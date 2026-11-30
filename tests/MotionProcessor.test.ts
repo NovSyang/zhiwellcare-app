@@ -41,4 +41,20 @@ describe('MotionProcessor', () => {
     expect(right.horizontalDeg).toBe(10)
     expect(forward.verticalDeg).toBe(10)
   })
+
+  it('训练方向角跨过零度时，中心校准和相对差值都走最短角距', () => {
+    const processor = new MotionProcessor()
+    // 模拟 DongJing 静止时在 0° 两侧抖动，原始欧拉角用于调试。
+    const sample = (heading: number, timestamp: number): SensorFrame => ({
+      ...frame(113, 2, timestamp), angleZ: heading,
+      trainingAngles: { horizontalDeg: -heading, verticalDeg: -2 },
+    })
+    processor.startCalibration(300)
+    for (const [i, heading] of [359, 0, 1, 359, 1].entries()) {
+      processor.process(sample(heading, 1_000 + i * 75), true)
+    }
+    expect(processor.process(sample(0, 1_320), true)).toMatchObject({ calibrated: true, x: 0, y: 0 })
+    expect(processor.getRelativeMotion(sample(355, 1_340)).horizontalDeg).toBe(5)
+    expect(processor.getRelativeMotion(sample(5, 1_360)).horizontalDeg).toBe(-5)
+  })
 })

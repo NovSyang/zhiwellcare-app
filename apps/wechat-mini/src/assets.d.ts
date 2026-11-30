@@ -8,3 +8,5 @@ declare module '*.jpg' {
 declare const __MINI_CATALOG_BASE_URL__: string
 /** 构建期注入的小程序独立版本。 */
 declare const __MINI_BUILD_VERSION__: string
+/** 构建期注入的 DongJing BLE 串口透传参数。 */
+declare const __MINI_DONGJING_BLE__: import('./platform/ble/WeChatBleProfiles').DongJingBleOptions

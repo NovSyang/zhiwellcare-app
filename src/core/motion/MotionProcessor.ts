@@ -46,8 +46,11 @@ export class MotionProcessor {
 
   /** 将原始姿态转换为项目统一的前后左右相对运动。 */
   getRelativeMotion(frame: SensorFrame): RelativeMotion {
-    const relativeAngleX = frame.angleX - this.zeroAngleX
-    const relativeAngleY = frame.angleY - this.zeroAngleY
+    const { angleX, angleY } = getControlAngles(frame)
+    const relativeAngleX = angleX - this.zeroAngleX
+    const horizontalDelta = angleY - this.zeroAngleY
+    // 航向跨过零度时，按离中心最近的方向计算本次挥腕角度。
+    const relativeAngleY = frame.trainingAngles ? shortestAngle(horizontalDelta) : horizontalDelta
     return {
       relativeAngleX,
       relativeAngleY,
@@ -131,8 +134,13 @@ export class MotionProcessor {
       this.calibrationStartedAt = frame.timestamp
     }
 
-    this.calibrationSamplesX.push(frame.angleX)
-    this.calibrationSamplesY.push(frame.angleY)
+    const { angleX, angleY } = getControlAngles(frame)
+    const firstAngleY = this.calibrationSamplesY[0]
+    // 水平校准样本以首帧为基准展开，避免 359° 和 1° 平均成 180°。
+    const sampleAngleY = frame.trainingAngles && firstAngleY !== undefined
+      ? firstAngleY + shortestAngle(angleY - firstAngleY) : angleY
+    this.calibrationSamplesX.push(angleX)
+    this.calibrationSamplesY.push(sampleAngleY)
 
     const elapsed = frame.timestamp - this.calibrationStartedAt
     if (elapsed < this.calibrationDurationMs) return
@@ -160,6 +168,17 @@ export class MotionProcessor {
     const effectiveValue = magnitude - deadZone
     return clamp(sign * (effectiveValue / effectiveRange), -1, 1)
   }
+}
+
+/** 设备自带方向角时，转换成现有校准使用的 X/Y 符号。 */
+function getControlAngles(frame: SensorFrame): Pick<SensorFrame, 'angleX' | 'angleY'> {
+  const angles = frame.trainingAngles
+  return angles ? { angleX: -angles.verticalDeg, angleY: angles.horizontalDeg } : frame
+}
+
+/** 用最近的等价角度表示差值。 */
+function shortestAngle(degrees: number): number {
+  return degrees - 360 * Math.round(degrees / 360)
 }
 
 function average(values: number[]): number {

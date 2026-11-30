@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
-import Taro, { useDidHide, useDidShow, useLoad, useReady, useUnload } from '@tarojs/taro'
+import Taro, { useDidHide, useDidShow, useLoad, useReady, useResize, useUnload } from '@tarojs/taro'
 import type { GameHudMetric, GameInput, TrainingRecord, TrainingSessionState } from '@/shared/core'
 import { TARGET_REACH_GAME_ID } from '@/shared/target-config'
 import {
@@ -56,7 +56,8 @@ const clock = createTrainingClock()
 let training: ReturnType<typeof createTrainingRun> | null = null
 let surface: CanvasSurface | null = null
 let drawFrame: (() => void) | null = null
-let animation: number | null = null
+// 原生动画和定时器都用取消函数管理，窗口变化时可以停止旧画布的绘制。
+let cancelAnimation: (() => void) | null = null
 let paintRevision = 0
 let timer: ReturnType<typeof setInterval> | undefined
 let latestInput: GameInput | null = null
@@ -67,6 +68,7 @@ let mounted = false
 let disposed = false
 let canvasRevision = 0
 let unsubscribe: (() => void) | undefined
+let confirmingExit = false
 
 // 保留旧入口默认训练，同时拒绝没有接入微信画布的游戏 ID。
 useLoad(({ game }) => { if (game) gameId.value = isMiniTrainingGameId(game) ? game : null })
@@ -81,6 +83,8 @@ useDidShow(() => {
   applyVisibility()
 })
 useDidHide(() => { pageVisible = false; applyVisibility() })
+// iPad 旋转或分屏改变的是当前页窗口尺寸，直接使用页面的尺寸变化回调。
+useResize(() => { if (mounted && game.value) resize() })
 useUnload(() => {
   disposed = true
   canvasRevision += 1
@@ -93,24 +97,22 @@ useUnload(() => {
 useMiniPageLock('横屏训练', () => setTrainingScreenOn(false))
 watch(foreground, applyVisibility, { flush: 'sync' })
 
-/** 保持唯一的页面姿态订阅，退后台时连同窗口事件一起解绑。 */
+/** 将校准后的游戏输入交给训练控制器，退后台时解绑。 */
 function subscribeToPageInput() {
   if (unsubscribe || !active || !mounted || disposed) return
   unsubscribe = sensorService.onSnapshot(({ gameInput }) => {
     latestInput = gameInput
-    if (!training) return
+    if (!training || finished.value) return
     const sameDevice = originalDeviceId === connectionSnapshot.value.binding?.deviceId
     training.run.receive(sameDevice ? gameInput : { ...gameInput, connected: false, calibrated: false, x: 0, y: 0 })
     syncRun()
   })
-  Taro.onWindowResize?.(resize)
 }
 
 function unsubscribeFromPageInput() {
   if (!unsubscribe) return
   unsubscribe()
   unsubscribe = undefined
-  Taro.offWindowResize?.(resize)
 }
 
 /** 小程序进后台时立即暂停，停掉绘制和判定，并清掉旧中心。 */
@@ -239,14 +241,14 @@ function syncRun() {
 
 /** 即使由设备回调触发状态切换，实际绘制也只在 Canvas 帧内执行。 */
 function schedulePainting() {
-  if (!active || !canvasReady.value || animation !== null || !surface || !drawFrame || finished.value) return
+  if (!active || !canvasReady.value || cancelAnimation || !surface || !drawFrame || finished.value) return
   const { node } = surface
   const draw = drawFrame
   const revision = paintRevision
-  animation = node.requestAnimationFrame(() => {
+  const paint = () => {
     // 已取消的旧帧即使迟到，也不能清除新画布的帧句柄。
     if (revision !== paintRevision) return
-    animation = null
+    cancelAnimation = null
     if (!active || disposed || finished.value || drawFrame !== draw) return
     try {
       draw()
@@ -258,12 +260,20 @@ function schedulePainting() {
       error.value = errorText(failure, '训练画布绘制失败，请重试。')
       syncRun()
     }
-  })
+  }
+  try {
+    const frame = node.requestAnimationFrame(paint)
+    cancelAnimation = () => node.cancelAnimationFrame(frame)
+  } catch {
+    // 某些原生画布缺少动画接口，用定时器继续绘制，训练判定仍由原业务时钟负责。
+    const fallback = globalThis.setTimeout(paint, 16)
+    cancelAnimation = () => globalThis.clearTimeout(fallback)
+  }
 }
 
 function toggleTrajectory() {
   trajectoryMode.value = trajectoryMode.value === 'tail' ? 'full' : 'tail'
-  // 暂停页可切换显示，但只补画一帧，业务时钟和录制保持冻结。
+  // 暂停页切换轨迹时只补画一帧，训练时间保持冻结。
   schedulePainting()
 }
 
@@ -275,8 +285,8 @@ function stopLoops() {
 
 function stopPainting() {
   paintRevision += 1
-  if (animation !== null) surface?.node.cancelAnimationFrame(animation)
-  animation = null
+  try { cancelAnimation?.() } catch { /* 已销毁的原生画布可能无法取消，绘制代次会拦截迟到回调。 */ }
+  cancelAnimation = null
 }
 
 async function begin() {
@@ -286,7 +296,11 @@ async function begin() {
   busy.value = true
   error.value = ''
   try {
-    const offers = await getTrainingOffers({ id: binding.deviceId, name: binding.name, address: binding.address })
+    // 与大厅使用同一个已验证的协议，避免用透传模块广播名猜测型号。
+    const offers = await getTrainingOffers(
+      { id: binding.deviceId, name: binding.name, address: binding.address },
+      sensorSnapshot.value?.orientationProtocol,
+    )
     if (disposed || !active || !surface || !readyForTraining.value || deviceBusy.value || interactionsBlocked.value) return
     const offer = offers.find(({ game }) => game.gameId === id)
     if (!offer?.device || binding.deviceId !== connectionSnapshot.value.binding?.deviceId || !latestInput) {
@@ -296,6 +310,9 @@ async function begin() {
     const draw = session.mount(surface, canvasOptions())
     session.run.receive(latestInput)
     session.run.start()
+    // 先绘制倒计时首帧，原生画布出错时留在带重试入口的开始面板。
+    try { draw() }
+    catch (failure) { canvasReady.value = false; throw failure }
     originalDeviceId = binding.deviceId
     drawFrame = draw
     training = session
@@ -348,20 +365,26 @@ async function saveRecord() {
 }
 
 async function exitTraining() {
-  pause()
-  if (saving.value || openingResult.value) return
+  if (saving.value || openingResult.value || confirmingExit) return
+  confirmingExit = true
   try {
+    pause()
     if (training && !saved.value) {
-      const decision = await Taro.showModal({ title: '离开本次训练', content: '离开后，本次未保存的训练将丢失。' })
-      if (!decision.confirm) return
+      const decision = await Taro.showModal(finished.value
+        ? { title: '离开本次训练', content: '离开后，本次未保存的训练将丢失。' }
+        : { title: '结束本次训练', content: '提前结束后，本次训练不会保存。' })
+      if (!decision.confirm || disposed) return
     }
+    // 页面离开时终止训练。跳转失败时，当前局仍停在暂停画面，可以重试。
     await clearExitAlert()
     if (Taro.getCurrentPages().length > 1) await navigateMini(() => Taro.navigateBack())
     else await navigateMini(() => Taro.switchTab({ url: '/pages/training/index' }))
   } catch (failure) {
     if (training && !saved.value) Taro.enableAlertBeforeUnload?.({ message: '本次训练尚未保存，退出会结束当前训练。' })
-    error.value = errorText(failure, '退出训练失败，请重试。')
-  }
+    const message = errorText(failure, '退出训练失败，请重试。')
+    if (finished.value) resultError.value = message
+    else error.value = message
+  } finally { confirmingExit = false }
 }
 
 /** 保存与跳转各自重试，跳转失败时同一条记录已经留在本机。 */
@@ -394,7 +417,7 @@ function errorText(failure: unknown, fallback: string) { return failure instance
   <view class="immersive-shell" :style="layout.insets">
     <canvas v-if="game" id="training-canvas" type="2d" class="immersive-canvas" />
     <!-- 训练数据和操作悬浮在画布上，横屏后画布使用整个窗口。 -->
-    <view v-if="game && !finished && (state === 'playing' || state === 'countdown')"
+    <view v-if="game && canvasReady && !finished && (state === 'playing' || state === 'countdown')"
       class="immersive-toolbar training-toolbar" :class="'training-toolbar--' + layout.density" :style="layout.toolbar">
       <view class="immersive-row training-hud-status">
         <view class="training-hud-primary">
@@ -430,6 +453,8 @@ function errorText(failure: unknown, fallback: string) { return failure instance
           <text class="immersive-title">{{ game?.name ?? '训练不可用' }}</text>
           <text v-if="!game" class="immersive-note">当前版本没有这项训练。</text>
           <template v-else>
+            <!-- 画布或横屏尚未就绪时，保留页面提示和返回入口。 -->
+            <text v-if="!canvasReady && !error" class="immersive-note">正在初始化训练画布…</text>
             <text v-if="state === 'idle'" class="immersive-note">{{ game.instructions }}</text>
             <text v-else-if="state === 'paused'" class="immersive-note">{{ reason ? pauseText[reason] : '训练已暂停。' }}</text>
             <view class="immersive-row"><MiniCompactDeviceStatus /></view>
@@ -450,7 +475,7 @@ function errorText(failure: unknown, fallback: string) { return failure instance
               </button>
               <button v-if="calibrating" size="mini" class="immersive-button" :disabled="interactionsBlocked" @tap="cancelTrainingCalibration">取消校准</button>
             </template>
-            <button size="mini" class="immersive-button" @tap="exitTraining">{{ state === 'idle' ? '返回训练大厅' : '结束并离开' }}</button>
+            <button size="mini" class="immersive-button" @tap="exitTraining">{{ state === 'idle' ? '返回训练大厅' : '结束训练' }}</button>
           </view>
         </template>
       </view>

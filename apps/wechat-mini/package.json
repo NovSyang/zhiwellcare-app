@@ -7,8 +7,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "dev": "taro build --type weapp --watch",
-    "build": "taro build --type weapp",
+    "dev": "node --import ./scripts/load-local-env.mjs ./node_modules/@tarojs/cli/bin/taro build --type weapp --watch",
+    "build": "node --import ./scripts/load-local-env.mjs ./node_modules/@tarojs/cli/bin/taro build --type weapp",
     "verify:build": "node scripts/verify-build.mjs",
     "typecheck": "vue-tsc --noEmit",
     "lint": "eslint config src scripts babel.config.cjs eslint.config.mjs --max-warnings 0"

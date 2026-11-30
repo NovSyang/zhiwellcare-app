@@ -9,10 +9,13 @@ const tabs = [
 
 export default defineAppConfig({
   pages: tabs.map(({ pagePath }) => pagePath),
+  // iPad 需要在全局允许旋转，训练页的横屏配置才有机会生效。
+  resizable: true,
   // 详情页按需加载，五个 Tab 保持在主包。
   subPackages: [
     { root: 'features/content', pages: ['course/index', 'goods/index'] },
     { root: 'features/history', pages: ['list/index', 'detail/index', 'replay/index', 'overview/index'] },
+    // 活动范围向导从训练设置进入，按需加载。
     { root: 'features/settings', pages: ['range/index'] },
     { root: 'features/training', pages: ['session/index', 'result/index'] },
     // 「我的」二级功能按需载入，首页只保留入口。

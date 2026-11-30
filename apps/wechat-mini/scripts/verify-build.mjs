@@ -10,6 +10,7 @@ const project = JSON.parse(readFileSync(join(output, 'project.config.json'), 'ut
 const packages = app.subPackages ?? []
 const routes = [...app.pages, ...packages.flatMap(({ root, pages }) => pages.map((page) => `${root}/${page}`))]
 const common = readFileSync(join(output, 'common.js'), 'utf8')
+const appEntry = readFileSync(join(output, 'app.js'), 'utf8')
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const lockfile = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'))
 
@@ -19,6 +20,14 @@ assert.equal(project.compileType, 'miniprogram')
 assert.deepEqual(app.tabBar.list.map(({ text }) => text), ['设备', '训练', '课程', '商城', '我的'])
 assert.equal(routes.length, 17)
 assert.equal(packages.length, 5)
+// iPad 屏幕旋转开关必须进入实际扫码预览的全局配置。
+assert.equal(app.resizable, true, '小程序未启用 iPad 屏幕旋转')
+// 微信需要在入口文件顶层注册应用和页面，检查调用仍位于打包回调之后。
+assert.match(appEntry, /\nApp\(__wechatEntryOptions\);\s*$/, '应用入口缺少顶层 App 注册调用')
+
+// 公开版本只注册活动范围向导，设备页有连接和校准功能。
+const diagnosticDirectory = 'features/settings/sensor-debug/'
+assert.ok(!routes.some((route) => route.startsWith(diagnosticDirectory)), '仍在注册旧传感器调试页')
 
 // 版本来自小程序独立清单，锁文件与实际注入的构建号保持一致。
 assert.match(manifest.version, /^\d+\.\d+\.\d+$/)
@@ -125,6 +134,7 @@ for (const [route, orientation, navigationStyle] of immersiveRoutes) {
 // 校验实际生成的训练页，避免把旧工具栏产物重新拿去扫码预览。
 const trainingPage = join(output, 'features/training/session/index')
 const trainingJs = readFileSync(`${trainingPage}.js`, 'utf8')
+assert.doesNotMatch(trainingJs, /(?:输入|\\u8f93\\u5165) X /i, '训练页仍显示实时传感器输入坐标')
 const trainingStyles = [...readFileSync(`${trainingPage}.wxss`, 'utf8').matchAll(/([^{}]+)\{([^{}]*)\}/g)]
 assert.ok(trainingJs.includes('--training-hud-top') && trainingJs.includes('training-action--trajectory'), '训练页缺少胶囊同排工具栏')
 assert.match(trainingJs, / (?:↑|\\u2191)/i, '实时路线小窗缺少向上指示')
@@ -143,6 +153,8 @@ for (const route of routes) {
   for (const extension of ['js', 'json', 'wxml']) {
     assert.ok(statSync(join(output, `${route}.${extension}`)).size > 0, `缺少 ${route}.${extension}`)
   }
+  const entry = readFileSync(join(output, `${route}.js`), 'utf8')
+  assert.match(entry, /\nPage\(__wechatEntryOptions\);\s*$/, `${route} 缺少顶层 Page 注册调用`)
 }
 
 const sizes = new Map([['主包', 0], ...packages.map(({ root }) => [root, 0])])
@@ -150,9 +162,12 @@ for (const file of readdirSync(output, { recursive: true, withFileTypes: true })
   if (!file.isFile()) continue
   const absolute = join(file.parentPath, file.name)
   const name = relative(output, absolute).replaceAll('\\', '/')
+  assert.ok(!name.startsWith(diagnosticDirectory), `构建目录仍有旧诊断产物 ${name}`)
   if (file.name.endsWith('.js')) {
     // 独立检查生产产物，避免原 APP 的渲染器或 Node 运行时进入小程序。
     const js = readFileSync(absolute, 'utf8')
+    // 诊断入口和导出代码可能被打入共享包，遍历所有脚本检查。
+    assert.doesNotMatch(js, /sensor-debug\/index|dongjing-diagnostic\.txt|training-sensor-data\.txt|shareFileMessage/, name)
     assert.doesNotMatch(js, /pixi\.js|@pixi\/|@capacitor(?:-community)?\/|@tauri-apps\/|process\.env\.|require\(['"](?:node:|electron)/, name)
     assert.doesNotMatch(js, /(?:\.\.\/assets\/mall\/|assets\/images\/(?:wrist-motion-home-trainer|adult-finger-separator-board|head-massager))/, name)
   }

@@ -4,6 +4,7 @@ import type { MotionConfig } from '../motion/MotionConfig'
 import type { ISensorTransport } from './ISensorTransport'
 import type { SensorConnectionState, SensorDevice } from './SensorDevice'
 import type { SensorFrame } from './SensorFrame'
+import type { SensorOrientationStream } from './SensorOrientationStream'
 import { BATTERY_POLL_INTERVAL_MS, createEmptyBatteryState, decodeBatteryPercent, type SensorBatteryState } from './bsbt91/BsBt91Battery'
 import {
   createReadBatteryCommand,
@@ -24,6 +25,8 @@ export interface SensorRuntimeSnapshot {
   rateHz: number
   rawHex: string
   battery: SensorBatteryState
+  /** 为空时使用原有的 BS-BT91 姿态和电量协议。 */
+  orientationProtocol?: SensorOrientationStream['protocol']
 }
 
 type DelayFunction = (milliseconds: number) => Promise<void>
@@ -44,6 +47,7 @@ export class SensorService {
   private assembler = new BsBt91FrameAssembler()
   private parser = new BsBt91Parser()
   private registerParser = new BsBt91RegisterParser()
+  private orientationStream?: SensorOrientationStream
   readonly motion = new MotionProcessor()
 
   private snapshotCallbacks = new Set<(snapshot: SensorRuntimeSnapshot) => void>()
@@ -85,7 +89,15 @@ export class SensorService {
       await this.transport.connect(deviceId)
       transportConnected = true
       this.ensureSetupActive(generation)
-      await this.ensureOutputRate50Hz(generation)
+      this.orientationStream = this.transport.getOrientationStream?.()
+      if (this.orientationStream) {
+        await this.orientationStream.initialize((bytes) => {
+          this.ensureSetupActive(generation)
+          return this.transport.write(bytes)
+        })
+      } else {
+        await this.ensureOutputRate50Hz(generation)
+      }
       this.ensureSetupActive(generation)
       this.finishConnectionSetup(generation)
     } catch (error) {
@@ -99,7 +111,8 @@ export class SensorService {
         throw error
       }
 
-      const setupError = new Error(INITIALIZATION_FAILED_MESSAGE)
+      // 透传设备给出串口应答或姿态流的具体失败信息。
+      const setupError = this.orientationStream ? toError(error) : new Error(INITIALIZATION_FAILED_MESSAGE)
       this.failConnectionSetup(setupError)
       if (shouldDisconnect) {
         try { await this.transport.disconnect() } catch { /* 初始化错误仍由统一提示交给连接管理器。 */ }
@@ -112,6 +125,7 @@ export class SensorService {
     this.connectionGeneration += 1
     this.setupGeneration = null
     this.transportReady = false
+    this.clearOrientationStream()
     this.rejectPendingRegisterReads(new Error('设备连接已取消。'))
     this.stopBatteryPolling()
     this.gameInput = { ...this.gameInput, connected: false, x: 0, y: 0 }
@@ -124,7 +138,11 @@ export class SensorService {
     this.setupGeneration = this.connectionGeneration
     this.transportReady = false
     this.rejectPendingRegisterReads(new Error('新的设备连接已开始。'))
+    // 新设备配置完成前不复用上一台设备的姿态或原始数据。
+    this.clearOrientationStream()
     this.assembler.reset()
+    this.frame = null
+    this.rawHex = ''
     this.frameTimes = []
     this.stopBatteryPolling()
     this.clearBattery()
@@ -134,7 +152,7 @@ export class SensorService {
 
   /** 发送读取命令；电量值会稍后通过 FFE4 的 0x71 Notify 返回。 */
   async readBattery(): Promise<void> {
-    if (this.state !== 'connected') return
+    if (this.state !== 'connected' || this.orientationStream) return
     await this.transport.write(createReadBatteryCommand())
   }
 
@@ -168,6 +186,13 @@ export class SensorService {
   }
 
   private handleData(chunk: Uint8Array, timestamp: number): void {
+    if (this.orientationStream) {
+      for (const { frame, bytes } of this.orientationStream.push({ data: chunk, timestamp })) {
+        this.rawHex = toHex(bytes)
+        this.publishOrientation(frame)
+      }
+      return
+    }
     const assembled = this.assembler.push(chunk, timestamp)
     for (const item of assembled) {
       this.rawHex = toHex(item.bytes)
@@ -192,6 +217,7 @@ export class SensorService {
     this.state = state
     if (state === 'disconnected' || state === 'error') {
       this.transportReady = false
+      this.clearOrientationStream()
       this.rejectPendingRegisterReads(new Error('设备连接已中断。'))
     }
     this.stopBatteryPolling()
@@ -200,15 +226,19 @@ export class SensorService {
     this.publish()
   }
 
-  /** 0x61 是唯一可进入 MotionProcessor 与频率统计的高频姿态数据。 */
+  /** BS-BT91 的 0x61 实时帧进入姿态处理，寄存器回包单独处理。 */
   private handleRealtimeFrame(bytes: Uint8Array, timestamp: number): void {
     const frame = this.parser.parseRealtimeFrame(bytes, timestamp)
-    if (!frame) return
+    if (frame) this.publishOrientation(frame)
+  }
 
+  /** 两种协议使用同一采样统计、中心校准和游戏输入流程。 */
+  private publishOrientation(frame: SensorFrame): void {
     this.frame = frame
     this.frameTimes.push(frame.timestamp)
     const threshold = frame.timestamp - 1000
-    while (this.frameTimes.length > 0 && this.frameTimes[0] < threshold) {
+    // 去掉整整一秒前的样本，避免每 20ms 一帧时统计显示 51Hz。
+    while (this.frameTimes.length > 0 && this.frameTimes[0] <= threshold) {
       this.frameTimes.shift()
     }
 
@@ -311,10 +341,10 @@ export class SensorService {
   private finishConnectionSetup(generation: number): void {
     this.ensureSetupActive(generation)
     this.setupGeneration = null
-    this.frameTimes = []
+    if (!this.orientationStream) this.frameTimes = []
     this.state = 'connected'
     if (this.frame) this.gameInput = this.motion.process(this.frame, true)
-    this.startBatteryPolling()
+    if (!this.orientationStream) this.startBatteryPolling()
     this.publish()
   }
 
@@ -323,6 +353,7 @@ export class SensorService {
     this.setupGeneration = null
     this.transportReady = false
     this.rejectPendingRegisterReads(error)
+    this.clearOrientationStream()
     this.stopBatteryPolling()
     this.clearBattery()
     this.gameInput = { ...this.gameInput, connected: false, x: 0, y: 0 }
@@ -349,13 +380,15 @@ export class SensorService {
   }
 
   private async pollBattery(): Promise<void> {
-    if (this.state !== 'connected') return
+    const generation = this.connectionGeneration
+    if (this.state !== 'connected' || this.orientationStream) return
     try {
       await this.readBattery()
     } catch {
       // 单次读取失败只等待下一轮，不影响 BLE 连接与正在进行的训练。
     }
-    if (this.state === 'connected') {
+    // 旧设备进行中的读取结束后，不能给新连接启动电量轮询。
+    if (this.state === 'connected' && generation === this.connectionGeneration) {
       this.batteryPollTimer = setTimeout(() => { void this.pollBattery() }, BATTERY_POLL_INTERVAL_MS)
     }
   }
@@ -369,6 +402,11 @@ export class SensorService {
     this.battery = createEmptyBatteryState()
   }
 
+  private clearOrientationStream(): void {
+    this.orientationStream?.reset()
+    this.orientationStream = undefined
+  }
+
   private getSnapshot(): SensorRuntimeSnapshot {
     return {
       state: this.state,
@@ -377,6 +415,7 @@ export class SensorService {
       rateHz: this.frameTimes.length,
       rawHex: this.rawHex,
       battery: { ...this.battery },
+      orientationProtocol: this.orientationStream?.protocol,
     }
   }
 

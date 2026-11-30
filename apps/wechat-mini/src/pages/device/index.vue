@@ -16,7 +16,7 @@ const { viewport, scrollStyle, fallbackPageScroll } = useMiniTabPage('pages/devi
 
 const labels: Record<SensorConnectionState, string> = {
   idle: '未连接', scanning: '正在扫描', connecting: '正在连接', discovering: '正在发现服务',
-  subscribing: '正在订阅通知', configuring: '正在校验 50Hz 输出', connected: '设备已连接',
+  subscribing: '正在订阅通知', configuring: '正在校验姿态数据', connected: '设备已连接',
   disconnected: '已断开', error: '连接异常',
 }
 const candidates = ref<SensorDevice[]>([])
@@ -25,6 +25,8 @@ const error = ref('')
 const scanned = ref(false)
 const binding = computed(() => connectionSnapshot.value.binding)
 const state = computed(() => sensorSnapshot.value?.state ?? 'idle')
+// DongJing 欧拉角协议没有电量字段，设备页只显示实际采样频率。
+const showBattery = computed(() => sensorSnapshot.value?.orientationProtocol !== 'dongjing')
 const disabled = computed(() => busy.value || interactionsBlocked.value || deviceBusy.value || deviceState.value.calibrating)
 const owner = Symbol('设备页连接')
 let revision = 0
@@ -83,7 +85,7 @@ function connect(device: SensorDevice) {
           <text class="mini-card-title">{{ binding?.name ?? '腕部训练设备' }}</text>
           <text class="mini-description">{{ readyForTraining ? '已完成中心校准，可开始训练' : labels[state] }}</text>
           <text v-if="state === 'connected'" class="mini-description">
-            数据 {{ sensorSnapshot?.rateHz ?? 0 }} Hz · 电量 {{ sensorSnapshot?.battery.percent == null ? '读取中' : sensorSnapshot.battery.percent + '%' }}
+            数据 {{ sensorSnapshot?.rateHz ?? 0 }} Hz<text v-if="showBattery"> · 电量 {{ sensorSnapshot?.battery.percent == null ? '读取中' : sensorSnapshot.battery.percent + '%' }}</text>
           </text>
           <text v-if="connectionSnapshot.message" class="mini-description">{{ connectionSnapshot.message }}</text>
           <text v-if="error || deviceState.error" class="mini-error">{{ error || deviceState.error }}</text>
@@ -100,7 +102,7 @@ function connect(device: SensorDevice) {
 
         <view class="mini-card">
           <text class="mini-card-title">查找设备</text>
-          <text class="mini-description">扫描附近的 BS-BT91，通过蓝牙接收腕部姿态用于训练和校准。</text>
+          <text class="mini-description">支持 BS-BT91 和通过 BLE 串口透传连接的 DongJing-S/N。</text>
           <button class="mini-primary" :disabled="disabled" @tap="scan">{{ state === 'connected' ? '查找其他设备' : '扫描蓝牙设备' }}</button>
           <text v-if="scanned && !candidates.length" class="mini-description">暂未发现训练设备。请确认设备已开机并靠近手机。</text>
           <button v-for="device in candidates" :key="device.id" :disabled="disabled" @tap="connect(device)">

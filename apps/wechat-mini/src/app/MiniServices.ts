@@ -17,8 +17,8 @@ import { MiniUpdateService } from './MiniUpdateService'
 import { readMiniVersion } from './MiniVersion'
 import { miniSafety, withMiniOperationLock } from './MiniPageSafety'
 
-// 姿态帧使用 Unix 毫秒，与共享校准链路使用的时间基准一致。
-const transport = new WeChatBleTransport(Taro, { nowEpochMs: Date.now })
+// 姿态帧使用 Unix 毫秒，透传模块的专用特征从小程序构建配置读取。
+const transport = new WeChatBleTransport(Taro, { nowEpochMs: Date.now }, undefined, __MINI_DONGJING_BLE__)
 const miniStorage = new WeChatStorageStore(Taro)
 export const courseCheckins = new CourseCheckins(miniStorage)
 const { connectionManager, motionProfileService, sensorService } = createSensorServices(
@@ -113,7 +113,8 @@ sensorService.onSnapshot((snapshot) => {
   // 校准开始、结束和掉线即时传播，普通姿态刷新保持 10Hz。
   if (now - lastUiUpdateAt >= 100 || !previous || previous.state !== snapshot.state
     || previous.gameInput.calibrated !== snapshot.gameInput.calibrated
-    || previous.battery.updatedAt !== snapshot.battery.updatedAt || deviceState.value.calibrating !== calibrating) {
+    || previous.battery.updatedAt !== snapshot.battery.updatedAt || deviceState.value.calibrating !== calibrating
+    || previous.orientationProtocol !== snapshot.orientationProtocol) {
     sensorSnapshot.value = snapshot
     lastUiUpdateAt = now
   }

@@ -4,7 +4,7 @@ import type { DeviceCapabilityTag, MatchTag } from './CapabilityTags'
 export const CATALOG_SCHEMA_VERSION = 1
 
 /** 硬件协议标识：平台层 BLE 传输据此识别设备帧协议。 */
-export type DeviceProtocolId = 'bs-bt91' | 'generic-ble' | null
+export type DeviceProtocolId = 'bs-bt91' | 'dongjing' | 'generic-ble' | null
 
 /** 设备型号目录项（由后端 /api/v1/catalog/devices 提供，Mock 源内置首版）。 */
 export interface DeviceModelInfo {

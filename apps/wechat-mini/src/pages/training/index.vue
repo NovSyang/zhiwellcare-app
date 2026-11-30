@@ -28,7 +28,8 @@ async function refresh() {
   try {
     const binding = connectionSnapshot.value.binding
     const device = binding && sensorConnected.value ? { id: binding.deviceId, name: binding.name, address: binding.address } : undefined
-    const current = await getTrainingOffers(device)
+    // 姿态协议来自底层握手，通用透传模块的名字可能与 IMU 型号无关。
+    const current = await getTrainingOffers(device, sensorSnapshot.value?.orientationProtocol)
     if (request !== revision) return
     offers.value = current
     error.value = ''

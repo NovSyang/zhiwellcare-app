@@ -14,7 +14,8 @@ defineProps<{ devicePage?: boolean }>()
 const mode = ref<'closed' | 'menu' | 'dialog'>('closed')
 const dialog = ref<InstanceType<typeof MiniDeviceSwitchDialog> | null>(null)
 const status = computed(() => presentDeviceStatus({ ...deviceState.value, connection: connectionSnapshot.value, sensor: sensorSnapshot.value }))
-const statusText = computed(() => status.value.label + (status.value.connected
+// 无电量能力时，读屏和视觉菜单使用相同的连接状态。
+const statusText = computed(() => status.value.label + (status.value.showBattery
   ? status.value.batteryPercent === null ? '，电量读取中' : `，电量 ${status.value.batteryPercent}%`
   : ''))
 const binding = computed(() => connectionSnapshot.value.binding)
@@ -59,7 +60,7 @@ watch(foreground, (active) => { if (!active) close() }, { flush: 'sync' })
       :aria-label="statusText" :aria-expanded="mode === 'menu'" @tap="toggle">
       <text class="mini-device-dot" :class="'mini-device-' + status.tone" />
       <text>{{ status.label }}</text>
-      <MiniDeviceBattery v-if="status.connected" :percent="status.batteryPercent" :fill="status.batteryFill" :low="status.batteryLow" />
+      <MiniDeviceBattery v-if="status.showBattery" :percent="status.batteryPercent" :fill="status.batteryFill" :low="status.batteryLow" />
       <text>{{ mode === 'menu' ? '▼' : '▲' }}</text>
     </button>
     <template v-if="mode === 'menu'">
@@ -67,7 +68,7 @@ watch(foreground, (active) => { if (!active) close() }, { flush: 'sync' })
       <view class="mini-device-menu">
         <text class="mini-card-title mini-device-name">{{ binding?.name || '未绑定设备' }}</text>
         <text class="mini-description">{{ status.label }}{{ status.calibrationLabel ? ' · ' + status.calibrationLabel : '' }}</text>
-        <text v-if="status.connected" class="mini-description">电量 {{ status.batteryPercent == null ? '读取中' : status.batteryPercent + '%' }}</text>
+        <text v-if="status.showBattery" class="mini-description">电量 {{ status.batteryPercent == null ? '读取中' : status.batteryPercent + '%' }}</text>
         <text v-if="status.connected && deviceState.action === 'scanning'" class="mini-description">正在查找其他设备</text>
         <text v-if="deviceState.error || connectionSnapshot.message" class="mini-description">{{ deviceState.error || connectionSnapshot.message }}</text>
         <text v-if="deviceState.policyNeedsRepair" class="mini-description">请手动连接设备以恢复自动重连设置。</text>

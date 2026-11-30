@@ -260,10 +260,13 @@ page {
   color: var(--c-ink-2);
 }
 
-/* 横屏控件用固定逻辑像素，避免 rpx 随横屏长边放大。 */
+/* 横屏控件用固定逻辑像素。旧 iPad WebView 也能通过四个边距撑满页面。 */
 .immersive-shell {
   position: fixed;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   overflow: hidden;
   background: #0a1733;
   color: #fff;
@@ -308,7 +311,10 @@ page {
 
 .immersive-overlay {
   position: absolute;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   display: flex;
   align-items: center;
   justify-content: center;

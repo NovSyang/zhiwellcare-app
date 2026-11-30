@@ -20,9 +20,11 @@ export function presentDeviceStatus(input: Input) {
     && !['suspending', 'disconnecting', 'forgetting', 'selecting', 'reconnecting', 'auto-connecting'].includes(action)
     && connection.operation === 'idle'
   const value = sensor?.battery.percent
-  const batteryPercent = connected && typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null
+  // DongJing 姿态协议没有电量读数，隐藏电量状态和加载提示。
+  const showBattery = connected && sensor?.orientationProtocol !== 'dongjing'
+  const batteryPercent = showBattery && typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null
   const base = {
-    connected, batteryPercent, batteryFill: getBatteryFillPercent(batteryPercent), batteryLow: isLowBatteryPercent(batteryPercent),
+    connected, showBattery, batteryPercent, batteryFill: getBatteryFillPercent(batteryPercent), batteryLow: isLowBatteryPercent(batteryPercent),
     calibrationLabel: connected ? calibrating ? '正在校准中心' : sensor?.gameInput.calibrated ? '中心已校准' : '需校准中心' : '',
   }
   if (!foreground) return { ...base, label: '设备未连接', tone: 'offline' }

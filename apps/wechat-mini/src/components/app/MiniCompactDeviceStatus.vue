@@ -4,7 +4,7 @@ import { connectionSnapshot, deviceState, sensorSnapshot } from '../../app/MiniS
 import { presentDeviceStatus } from '../../app/MiniDeviceStatusPresentation'
 import MiniDeviceBattery from './MiniDeviceBattery.vue'
 
-// 游戏内仅显示状态和电量，设备操作仍由原训练流程提供。
+// 游戏内显示连接状态，电量仅在设备协议可读取时展示。
 const status = computed(() => presentDeviceStatus({ ...deviceState.value, connection: connectionSnapshot.value, sensor: sensorSnapshot.value }))
 </script>
 
@@ -12,7 +12,7 @@ const status = computed(() => presentDeviceStatus({ ...deviceState.value, connec
   <view class="immersive-chip mini-compact-device">
     <text class="mini-device-dot" :class="'mini-device-' + status.tone" />
     <text>{{ status.label }}</text>
-    <MiniDeviceBattery v-if="status.connected" :percent="status.batteryPercent" :fill="status.batteryFill" :low="status.batteryLow" />
+    <MiniDeviceBattery v-if="status.showBattery" :percent="status.batteryPercent" :fill="status.batteryFill" :low="status.batteryLow" />
   </view>
 </template>
 
