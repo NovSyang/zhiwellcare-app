@@ -1,6 +1,7 @@
 import type { IKeyValueStore } from '../storage/IKeyValueStore'
 import { StorageKeys } from '../storage/StorageKeys'
 import type { SensorDevice } from './SensorDevice'
+import { normalizeMountingMode, type SensorMountingMode } from './SensorMountingMode'
 
 /** 最近一次成功连接设备的可恢复标识，不假定设备 ID 永远稳定。 */
 export interface DeviceBinding {
@@ -8,6 +9,8 @@ export interface DeviceBinding {
   address?: string
   name: string
   updatedAt: number
+  /** 旧存档可缺省，读取后按正面朝上处理。 */
+  mountingMode?: SensorMountingMode
 }
 
 /** 设备绑定的存储接口，方便连接管理与存储实现解耦。 */
@@ -26,12 +29,19 @@ export class LocalStorageDeviceBindingRepository implements IDeviceBindingReposi
     if (!raw) return null
     try {
       const value: unknown = JSON.parse(raw)
-      return isDeviceBinding(value) ? value : null
+      if (!isDeviceBinding(value)) return null
+      const mountingMode = normalizeMountingMode(value.mountingMode)
+      if (value.mountingMode !== undefined && value.mountingMode !== mountingMode) {
+        console.warn('设备绑定的安装方向无效，已按正面朝上处理。')
+      }
+      return { ...value, mountingMode }
     } catch { return null }
   }
 
   async save(binding: DeviceBinding): Promise<void> {
-    await this.store.set(StorageKeys.lastDevice, JSON.stringify(binding))
+    await this.store.set(StorageKeys.lastDevice, JSON.stringify({
+      ...binding, mountingMode: normalizeMountingMode(binding.mountingMode),
+    }))
   }
 
   async clear(): Promise<void> { await this.store.remove(StorageKeys.lastDevice) }

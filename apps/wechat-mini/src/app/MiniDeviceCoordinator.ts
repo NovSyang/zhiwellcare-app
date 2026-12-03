@@ -1,5 +1,6 @@
 import type { SensorConnectionManager } from '../../../../src/core/sensor/SensorConnectionManager'
 import type { SensorConnectionState, SensorDevice } from '../../../../src/core/sensor/SensorDevice'
+import type { SensorMountingMode } from '../../../../src/core/sensor/SensorMountingMode'
 import type { MiniOperationSafety } from './MiniOperationSafety'
 import type { MiniReconnectPolicy } from './MiniReconnectPolicy'
 
@@ -116,13 +117,14 @@ export class MiniDeviceCoordinator {
     return this.run('scanning', async () => this.options.scan())
   }
 
-  select(device: SensorDevice, owner?: symbol): Promise<void> {
+  select(device: SensorDevice, owner?: symbol, mountingMode?: SensorMountingMode): Promise<void> {
     return this.run('selecting', async (current) => {
       const binding = this.options.manager.getSnapshot().binding
+      // 重选当前设备只恢复原绑定，新设备才使用扫描界面的方向选项。
       if (binding?.deviceId === device.id && this.state === 'connected') return
       if (binding?.deviceId === device.id) await this.options.manager.reconnectNow()
-      else if (binding) await this.options.manager.switchDevice(device, this.options.policy.allows(binding.deviceId))
-      else await this.options.manager.connect(device)
+      else if (binding) await this.options.manager.switchDevice(device, this.options.policy.allows(binding.deviceId), mountingMode)
+      else await this.options.manager.connect(device, mountingMode)
       this.confirmConnected(device.id, current)
       await this.options.policy.save(device.id, true)
     }, owner)

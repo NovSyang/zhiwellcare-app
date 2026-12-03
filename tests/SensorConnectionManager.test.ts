@@ -3,6 +3,7 @@ import type { IDeviceBindingRepository, DeviceBinding } from '../src/core/sensor
 import { SensorConnectionManager, type SensorConnectionPort } from '../src/core/sensor/SensorConnectionManager'
 import type { SensorConnectionState, SensorDevice } from '../src/core/sensor/SensorDevice'
 import { SensorTransportError } from '../src/core/sensor/SensorTransportError'
+import type { SensorMountingMode } from '../src/core/sensor/SensorMountingMode'
 
 class BindingRepository implements IDeviceBindingRepository {
   saved: DeviceBinding | null
@@ -15,6 +16,8 @@ class BindingRepository implements IDeviceBindingRepository {
 class FakeSensor implements SensorConnectionPort {
   scans: SensorDevice[][] = []
   connected: string[] = []
+  // 每次连接分别记录设备和方向，覆盖重连及换机回退。
+  mountingModes: Array<SensorMountingMode | undefined> = []
   disconnected = 0
   resetCount = 0
   scanCount = 0
@@ -27,8 +30,9 @@ class FakeSensor implements SensorConnectionPort {
     if (this.scanError) throw this.scanError
     return this.scans.shift() ?? []
   }
-  async connect(deviceId: string): Promise<void> {
+  async connect(deviceId: string, mountingMode?: SensorMountingMode): Promise<void> {
     this.connected.push(deviceId)
+    this.mountingModes.push(mountingMode)
     if (this.connectFailures.has(deviceId)) throw new Error(`连接 ${deviceId} 失败`)
   }
   async disconnect(): Promise<void> { this.disconnected += 1; this.emit('disconnected') }
@@ -182,13 +186,37 @@ describe('SensorConnectionManager', () => {
     const sensor = new FakeSensor()
     sensor.connectFailures.add('replacement')
     sensor.scans = [[{ id: 'old-restored', address: 'AA', name: 'BS' }]]
-    const repository = new BindingRepository(boundDevice)
+    const repository = new BindingRepository({ ...boundDevice, mountingMode: 'back-up' })
     const manager = new SensorConnectionManager(sensor, repository, async () => {})
     await manager.initialize()
 
-    await expect(manager.switchDevice({ id: 'replacement', name: 'New BS' })).rejects.toThrow('连接 replacement 失败')
-    expect(repository.saved).toMatchObject({ deviceId: 'old-restored', address: 'AA', name: 'BS' })
+    await expect(manager.switchDevice({ id: 'replacement', name: 'New BS' }, true, 'front-up')).rejects.toThrow('连接 replacement 失败')
+    expect(repository.saved).toMatchObject({ deviceId: 'old-restored', address: 'AA', name: 'BS', mountingMode: 'back-up' })
     expect(sensor.connected).toEqual(['replacement', 'old-restored'])
+    expect(sensor.mountingModes).toEqual(['front-up', 'back-up'])
+  })
+
+  it('首次连接保存背面朝上，重启、掉线和手动重连沿用方向，换机更新方向', async () => {
+    const sensor = new FakeSensor()
+    const repository = new BindingRepository(null)
+    const first = new SensorConnectionManager(sensor, repository)
+    await first.initialize()
+    await first.connect(foundDevice, 'back-up')
+    expect(repository.saved?.mountingMode).toBe('back-up')
+    first.dispose()
+
+    // 新管理器模拟重启后从同一仓储读回绑定。
+    const reopened = new SensorConnectionManager(sensor, repository)
+    await reopened.initialize()
+    sensor.scans = [[foundDevice], [foundDevice], [foundDevice]]
+    await reopened.startupConnect()
+    await reopened.reconnectAfterDrop()
+    await reopened.reconnectNow()
+    await reopened.switchDevice({ id: 'replacement', name: 'New BS' }, true, 'front-up')
+    expect(sensor.mountingModes).toEqual(['back-up', 'back-up', 'back-up', 'back-up', 'front-up'])
+    expect(repository.saved).toMatchObject({ deviceId: 'replacement', mountingMode: 'front-up' })
+    await reopened.forgetCurrentDevice()
+    expect(repository.saved).toBeNull()
   })
 
   it('忘记设备会断开、清除绑定并重置中心校准', async () => {

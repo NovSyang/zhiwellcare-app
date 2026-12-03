@@ -1,11 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ISensorTransport } from '../src/core/sensor/ISensorTransport'
 import type { SensorConnectionState, SensorDataPacket, SensorDevice } from '../src/core/sensor/SensorDevice'
+import type { SensorOrientationStream } from '../src/core/sensor/SensorOrientationStream'
 import { SensorService, type SensorRuntimeSnapshot } from '../src/core/sensor/SensorService'
 
 class ConfigTransport implements ISensorTransport {
   writes: Uint8Array[] = []
   rateResponses: Array<number | null> = []
+  // 针对 ORIENT 可以模拟有效回包、旧固件无响应或切换透传设备。
+  orientResponse: number | null = null
+  orientationStream?: SensorOrientationStream
   disconnectCount = 0
   failCommandByte: number | null = null
   connectError: Error | null = null
@@ -13,6 +17,7 @@ class ConfigTransport implements ISensorTransport {
   private stateCallbacks = new Set<(state: SensorConnectionState) => void>()
 
   async scan(): Promise<SensorDevice[]> { return [] }
+  getOrientationStream() { return this.orientationStream }
   async connect(): Promise<void> {
     if (this.connectError) throw this.connectError
     this.emitState('connecting')
@@ -25,9 +30,10 @@ class ConfigTransport implements ISensorTransport {
   async write(data: Uint8Array): Promise<void> {
     if (this.failCommandByte === data[2]) throw new Error('write failed')
     this.writes.push(Uint8Array.from(data))
-    if (data[2] !== 0x27 || data[3] !== 0x03) return
-    const response = this.rateResponses.shift()
-    if (response !== undefined && response !== null) this.emitRegister(0x03, response)
+    if (data[2] !== 0x27) return
+    const register = data[3]
+    const response = register === 0x03 ? this.rateResponses.shift() : register === 0x23 ? this.orientResponse : null
+    if (response !== undefined && response !== null) this.emitRegister(register, response)
   }
   onData(callback: (packet: SensorDataPacket) => void): () => void {
     this.dataCallbacks.add(callback)
@@ -51,6 +57,7 @@ class ConfigTransport implements ISensorTransport {
 }
 
 const READ_RATE = Uint8Array.from([0xff, 0xaa, 0x27, 0x03, 0x00])
+const READ_ORIENT = Uint8Array.from([0xff, 0xaa, 0x27, 0x23, 0x00])
 const READ_BATTERY = Uint8Array.from([0xff, 0xaa, 0x27, 0x64, 0x00])
 const UNLOCK = Uint8Array.from([0xff, 0xaa, 0x69, 0x88, 0xb5])
 const SET_50_HZ = Uint8Array.from([0xff, 0xaa, 0x03, 0x08, 0x00])
@@ -176,6 +183,92 @@ describe('SensorService 50Hz initialization', () => {
   })
 })
 
+describe('小程序 BS-BT91 安装方向', () => {
+  it('两种物理安装的四方向和四象限在中心校准后产生相同的 ROM 与游戏输入', async () => {
+    const front = new ConfigTransport()
+    const back = new ConfigTransport()
+    front.rateResponses = [0x08]
+    back.rateResponses = [0x08]
+    front.orientResponse = back.orientResponse = 0
+    const frontService = new SensorService(front, undefined, true)
+    const backService = new SensorService(back, undefined, true)
+    try {
+      await frontService.connect('front', 'front-up')
+      await backService.connect('back', 'back-up')
+      expect(back.writes).toEqual([READ_RATE, READ_ORIENT, READ_BATTERY])
+      expect(serviceSnapshot(backService).bsBt91Mounting).toEqual({ mode: 'back-up', orient: 0 })
+      frontService.startCalibration()
+      backService.startCalibration()
+      // 同一个水平基准，背面上对应原始滚转和航向均在 ±180° 边界。
+      for (let at = 1000; at <= 2000; at += 200) {
+        front.emitData(realtimeFrame(), at)
+        back.emitData(realtimeFrame(-180, 0, -180), at)
+      }
+      const moves = [[20, 0], [-20, 0], [0, 20], [0, -20], [20, 20], [20, -20], [-20, 20], [-20, -20]]
+      for (const [roll, pitch] of moves) {
+        const rawRoll = roll > 0 ? 180 - roll : -180 - roll
+        front.emitData(realtimeFrame(roll, pitch, 0), 2020)
+        back.emitData(realtimeFrame(rawRoll, -pitch, -180), 2020)
+        const frontSnapshot = serviceSnapshot(frontService), backSnapshot = serviceSnapshot(backService)
+        const frontMotion = frontService.motion.getRelativeMotion(frontSnapshot.frame!)
+        const backMotion = backService.motion.getRelativeMotion(backSnapshot.frame!)
+        expect(backSnapshot.gameInput.calibrated).toBe(true)
+        expect(backSnapshot.gameInput.x).toBeCloseTo(frontSnapshot.gameInput.x, 5)
+        expect(backSnapshot.gameInput.y).toBeCloseTo(frontSnapshot.gameInput.y, 5)
+        expect(backMotion.horizontalDeg).toBeCloseTo(frontMotion.horizontalDeg, 5)
+        expect(backMotion.verticalDeg).toBeCloseTo(frontMotion.verticalDeg, 5)
+        expect(backSnapshot.rawBsBt91Frame?.angleX).toBeCloseTo(rawRoll, 2)
+      }
+    } finally {
+      await frontService.disconnect()
+      await backService.disconnect()
+    }
+  })
+
+  it.each([0x01, null])('ORIENT 为 %s 时只报告诊断并保留连接', async (orient) => {
+    vi.useFakeTimers()
+    const transport = new ConfigTransport()
+    transport.rateResponses = [0x08]
+    transport.orientResponse = orient
+    const service = new SensorService(transport, undefined, true)
+    const task = service.connect('device', 'back-up')
+    await vi.advanceTimersByTimeAsync(1000)
+    await expect(task).resolves.toBe('back-up')
+    expect(transport.writes).toEqual([READ_RATE, READ_ORIENT, READ_BATTERY])
+    expect(serviceSnapshot(service)).toMatchObject({ state: 'connected', bsBt91Mounting: { mode: 'back-up', orient } })
+    await service.disconnect()
+  })
+
+  it('配置期间主动断开，迟到的 ORIENT 回包不会恢复旧状态', async () => {
+    const transport = new ConfigTransport()
+    transport.rateResponses = [0x08]
+    const service = new SensorService(transport, undefined, true)
+    const cancelled = expect(service.connect('device', 'back-up')).rejects.toThrow('设备连接初始化已取消')
+    await flushAsyncWork()
+    expect(transport.writes).toContainEqual(READ_ORIENT)
+    await service.disconnect()
+    transport.emitRegister(0x23, 0)
+    await cancelled
+    expect(serviceSnapshot(service).bsBt91Mounting).toBeUndefined()
+  })
+
+  it('DongJing 透传沿用自己的姿态协议，不读取 BS-BT91 寄存器', async () => {
+    const transport = new ConfigTransport()
+    transport.orientationStream = {
+      protocol: 'dongjing',
+      initialize: async () => {},
+      push: () => [],
+      reset: () => {},
+    }
+    const service = new SensorService(transport, undefined, true)
+    await expect(service.connect('dongjing', 'back-up')).resolves.toBe('front-up')
+    expect(serviceSnapshot(service).orientationProtocol).toBe('dongjing')
+    expect(serviceSnapshot(service).bsBt91Mounting).toBeUndefined()
+    expect(transport.writes).toEqual([])
+    await service.disconnect()
+  })
+})
+
 function registerFrame(registerAddress: number, value: number): Uint8Array {
   const bytes = new Uint8Array(20)
   const view = new DataView(bytes.buffer)
@@ -186,10 +279,15 @@ function registerFrame(registerAddress: number, value: number): Uint8Array {
   return bytes
 }
 
-function realtimeFrame(): Uint8Array {
+function realtimeFrame(roll = 0, pitch = 0, yaw = 0): Uint8Array {
   const bytes = new Uint8Array(20)
   bytes[0] = 0x55
   bytes[1] = 0x61
+  // 复用真实 0x61 缩放，集成测试从原始字节进入校准和 ROM。
+  const view = new DataView(bytes.buffer)
+  for (const [index, value] of [roll, pitch, yaw].entries()) {
+    view.setInt16(14 + index * 2, Math.round(value * 32768 / 180), true)
+  }
   return bytes
 }
 

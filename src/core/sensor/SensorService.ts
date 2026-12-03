@@ -4,6 +4,8 @@ import type { MotionConfig } from '../motion/MotionConfig'
 import type { ISensorTransport } from './ISensorTransport'
 import type { SensorConnectionState, SensorDevice } from './SensorDevice'
 import type { SensorFrame } from './SensorFrame'
+import { adaptBsBt91Mounting } from './SensorMountingAdapter'
+import { DEFAULT_SENSOR_MOUNTING_MODE, normalizeMountingMode, type SensorMountingMode } from './SensorMountingMode'
 import type { SensorOrientationStream } from './SensorOrientationStream'
 import { BATTERY_POLL_INTERVAL_MS, createEmptyBatteryState, decodeBatteryPercent, type SensorBatteryState } from './bsbt91/BsBt91Battery'
 import {
@@ -27,9 +29,19 @@ export interface SensorRuntimeSnapshot {
   battery: SensorBatteryState
   /** 为空时使用原有的 BS-BT91 姿态和电量协议。 */
   orientationProtocol?: SensorOrientationStream['protocol']
+  /** 仅在启用安装适配的 BS-BT91 连接上提供。 */
+  bsBt91Mounting?: Readonly<BsBt91MountingStatus>
+  /** 转换前的 BS-BT91 实时帧，仅用于诊断。 */
+  rawBsBt91Frame?: SensorFrame
 }
 
 type DelayFunction = (milliseconds: number) => Promise<void>
+
+interface BsBt91MountingStatus {
+  mode: SensorMountingMode
+  /** undefined 表示读取中，null 表示未读到有效回包。 */
+  orient: number | null | undefined
+}
 
 interface PendingRegisterRead {
   generation: number
@@ -48,6 +60,8 @@ export class SensorService {
   private parser = new BsBt91Parser()
   private registerParser = new BsBt91RegisterParser()
   private orientationStream?: SensorOrientationStream
+  private bsBt91Mounting?: BsBt91MountingStatus
+  private rawBsBt91Frame?: SensorFrame
   readonly motion = new MotionProcessor()
 
   private snapshotCallbacks = new Set<(snapshot: SensorRuntimeSnapshot) => void>()
@@ -72,6 +86,8 @@ export class SensorService {
   constructor(
     private readonly transport: ISensorTransport,
     private readonly delay: DelayFunction = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+    // 由小程序入口启用，共享此服务的 APP 沿用原有帧和初始化命令。
+    private readonly enableBsBt91Mounting = false,
   ) {
     this.transport.onData((packet) => this.handleData(packet.data, packet.timestamp))
     this.transport.onStateChanged((state) => this.handleTransportState(state))
@@ -81,7 +97,7 @@ export class SensorService {
     return this.transport.scan()
   }
 
-  async connect(deviceId: string): Promise<void> {
+  async connect(deviceId: string, mountingMode?: SensorMountingMode): Promise<SensorMountingMode | void> {
     const generation = this.beginConnectionSetup()
     let transportConnected = false
 
@@ -96,10 +112,19 @@ export class SensorService {
           return this.transport.write(bytes)
         })
       } else {
+        if (this.enableBsBt91Mounting) {
+          // 实际协议确认后再应用方向，首帧处理前先丢弃旧连接的校准零点。
+          this.bsBt91Mounting = { mode: normalizeMountingMode(mountingMode), orient: undefined }
+          this.motion.resetCalibration()
+          this.gameInput = { ...this.gameInput, calibrated: false }
+        }
         await this.ensureOutputRate50Hz(generation)
+        if (this.bsBt91Mounting) await this.readBsBt91Orient(generation)
       }
       this.ensureSetupActive(generation)
+      const appliedMode = this.bsBt91Mounting?.mode ?? DEFAULT_SENSOR_MOUNTING_MODE
       this.finishConnectionSetup(generation)
+      if (this.enableBsBt91Mounting) return appliedMode
     } catch (error) {
       // 新连接或主动断开已经接管时，不允许旧任务再改变当前状态。
       if (generation !== this.connectionGeneration) throw error
@@ -125,7 +150,7 @@ export class SensorService {
     this.connectionGeneration += 1
     this.setupGeneration = null
     this.transportReady = false
-    this.clearOrientationStream()
+    this.clearProtocolState()
     this.rejectPendingRegisterReads(new Error('设备连接已取消。'))
     this.stopBatteryPolling()
     this.gameInput = { ...this.gameInput, connected: false, x: 0, y: 0 }
@@ -139,7 +164,7 @@ export class SensorService {
     this.transportReady = false
     this.rejectPendingRegisterReads(new Error('新的设备连接已开始。'))
     // 新设备配置完成前不复用上一台设备的姿态或原始数据。
-    this.clearOrientationStream()
+    this.clearProtocolState()
     this.assembler.reset()
     this.frame = null
     this.rawHex = ''
@@ -217,7 +242,7 @@ export class SensorService {
     this.state = state
     if (state === 'disconnected' || state === 'error') {
       this.transportReady = false
-      this.clearOrientationStream()
+      this.clearProtocolState()
       this.rejectPendingRegisterReads(new Error('设备连接已中断。'))
     }
     this.stopBatteryPolling()
@@ -228,8 +253,18 @@ export class SensorService {
 
   /** BS-BT91 的 0x61 实时帧进入姿态处理，寄存器回包单独处理。 */
   private handleRealtimeFrame(bytes: Uint8Array, timestamp: number): void {
+    // 小程序在确认实际协议前跳过实时帧，避免先用错误方向发布一帧。
+    if (this.enableBsBt91Mounting && !this.bsBt91Mounting) return
     const frame = this.parser.parseRealtimeFrame(bytes, timestamp)
-    if (frame) this.publishOrientation(frame)
+    if (!frame) return
+    if (!this.bsBt91Mounting) {
+      this.publishOrientation(frame)
+      return
+    }
+    this.rawBsBt91Frame = frame
+    // 校准、ROM 和游戏共用同一份标准帧，各订阅者无需再次转换。
+    const standardFrame = adaptBsBt91Mounting(frame, this.bsBt91Mounting.mode)
+    if (standardFrame) this.publishOrientation(standardFrame)
   }
 
   /** 两种协议使用同一采样统计、中心校准和游戏输入流程。 */
@@ -274,6 +309,21 @@ export class SensorService {
     if (verified.values[0] !== BS_BT91_OUTPUT_RATE.hz50) {
       throw new Error('设备未确认 50Hz 回传速率。')
     }
+  }
+
+  /** 两种外壳朝向都要求水平 ORIENT=0x00，只读取并显示诊断。 */
+  private async readBsBt91Orient(generation: number): Promise<void> {
+    const mounting = this.bsBt91Mounting
+    if (!mounting) return
+    let orient: number | null
+    try {
+      orient = (await this.readRegister(BS_BT91_REGISTER.orient, generation)).values[0] ?? null
+    } catch {
+      // 固件不支持或未应答时仍允许连接，过期连接则由代次检查中止。
+      orient = null
+    }
+    this.ensureSetupActive(generation)
+    this.bsBt91Mounting = { mode: mounting.mode, orient }
   }
 
   /** 等待指定寄存器的下一条 0x71 回包；等待器必须早于写命令注册。 */
@@ -353,7 +403,7 @@ export class SensorService {
     this.setupGeneration = null
     this.transportReady = false
     this.rejectPendingRegisterReads(error)
-    this.clearOrientationStream()
+    this.clearProtocolState()
     this.stopBatteryPolling()
     this.clearBattery()
     this.gameInput = { ...this.gameInput, connected: false, x: 0, y: 0 }
@@ -402,9 +452,12 @@ export class SensorService {
     this.battery = createEmptyBatteryState()
   }
 
-  private clearOrientationStream(): void {
+  private clearProtocolState(): void {
     this.orientationStream?.reset()
     this.orientationStream = undefined
+    // 掉线、主动断开与重新连接都不能沿用上一台设备的安装诊断。
+    this.bsBt91Mounting = undefined
+    this.rawBsBt91Frame = undefined
   }
 
   private getSnapshot(): SensorRuntimeSnapshot {
@@ -416,6 +469,8 @@ export class SensorService {
       rawHex: this.rawHex,
       battery: { ...this.battery },
       orientationProtocol: this.orientationStream?.protocol,
+      bsBt91Mounting: this.bsBt91Mounting,
+      rawBsBt91Frame: this.rawBsBt91Frame,
     }
   }
 

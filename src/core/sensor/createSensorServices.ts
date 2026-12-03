@@ -13,8 +13,10 @@ export function createSensorServices(
   storage: IKeyValueStore,
   matchDevice?: (binding: DeviceBinding, devices: SensorDevice[]) => SensorDevice | null,
   recoverAfterDrop?: () => void,
+  // 小程序单独启用双安装方式，其他平台继续使用既有协议流程。
+  enableBsBt91Mounting = false,
 ) {
-  const sensorService = new SensorService(transport)
+  const sensorService = new SensorService(transport, undefined, enableBsBt91Mounting)
   const connectionManager = new SensorConnectionManager(
     sensorService,
     new LocalStorageDeviceBindingRepository(storage),

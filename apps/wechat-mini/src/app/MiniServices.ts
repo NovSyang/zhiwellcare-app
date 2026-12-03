@@ -2,7 +2,7 @@ import Taro from '@tarojs/taro'
 import { createPinia, defineStore, storeToRefs } from 'pinia'
 import { computed, shallowRef } from 'vue'
 import {
-  CatalogService, CourseCheckins, createSensorServices, type SensorDevice, type SensorRuntimeSnapshot,
+  CatalogService, CourseCheckins, createSensorServices, type SensorDevice, type SensorMountingMode, type SensorRuntimeSnapshot,
 } from '@/shared/core'
 import { WeChatBleTransport } from '../platform/ble/WeChatBleTransport'
 import { WeChatStorageStore } from '../platform/WeChatStorageStore'
@@ -27,6 +27,8 @@ const { connectionManager, motionProfileService, sensorService } = createSensorS
   // 微信返回的设备 ID 不跨手机推断，重连只匹配本机已绑定的 ID。
   (binding, devices) => devices.find(({ id }) => id === binding.deviceId) ?? null,
   () => miniDeviceCoordinator.onDrop(),
+  // BS-BT91 双安装方向只在小程序启用。
+  true,
 )
 // 仅配置正式 HTTPS 目录地址时启动 HTTP；本地目录仍可离线使用。
 const catalogBase = __MINI_CATALOG_BASE_URL__
@@ -114,7 +116,8 @@ sensorService.onSnapshot((snapshot) => {
   if (now - lastUiUpdateAt >= 100 || !previous || previous.state !== snapshot.state
     || previous.gameInput.calibrated !== snapshot.gameInput.calibrated
     || previous.battery.updatedAt !== snapshot.battery.updatedAt || deviceState.value.calibrating !== calibrating
-    || previous.orientationProtocol !== snapshot.orientationProtocol) {
+    || previous.orientationProtocol !== snapshot.orientationProtocol
+    || previous.bsBt91Mounting !== snapshot.bsBt91Mounting) {
     sensorSnapshot.value = snapshot
     lastUiUpdateAt = now
   }
@@ -123,7 +126,9 @@ sensorService.onSnapshot((snapshot) => {
 
 export const initializeMiniServices = () => miniDeviceCoordinator.initialize()
 export const scanTrainingDevices = () => miniDeviceCoordinator.scan()
-export const selectTrainingDevice = (device: SensorDevice, owner?: symbol) => miniDeviceCoordinator.select(device, owner)
+/** 新绑定时将页面选中的安装方向传给全局设备动作。 */
+export const selectTrainingDevice = (device: SensorDevice, owner?: symbol, mountingMode?: SensorMountingMode) =>
+  miniDeviceCoordinator.select(device, owner, mountingMode)
 export const reconnectTrainingDevice = (requiredId?: string) => miniDeviceCoordinator.reconnect(requiredId)
 export const disconnectTrainingDevice = () => miniDeviceCoordinator.disconnect()
 export const startTrainingCalibration = () => miniDeviceCoordinator.startCalibration()

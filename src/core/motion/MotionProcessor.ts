@@ -2,6 +2,7 @@ import type { GameInput } from '../game-input/GameInput'
 import type { SensorFrame } from '../sensor/SensorFrame'
 import type { MotionConfig } from './MotionConfig'
 import { defaultMotionConfig } from './MotionConfig'
+import { CardinalInputStabilizer } from './CardinalInputStabilizer'
 
 export interface CalibrationSnapshot {
   active: boolean
@@ -24,6 +25,9 @@ export class MotionProcessor {
   private zeroAngleX = 0
   private zeroAngleY = 0
   private calibrated = false
+  private readonly cardinalInput = new CardinalInputStabilizer()
+  // 配置更新可能重新处理最近一帧，方向状态只随新帧推进。
+  private lastStabilized?: { frame: SensorFrame; x: number; y: number }
 
   private calibrationActive = false
   private calibrationStartedAt = 0
@@ -61,6 +65,7 @@ export class MotionProcessor {
   }
 
   startCalibration(durationMs = 1000): void {
+    this.resetCardinalInput()
     this.calibrationActive = true
     this.calibrationStartedAt = 0
     this.calibrationDurationMs = Math.max(300, durationMs)
@@ -70,6 +75,7 @@ export class MotionProcessor {
   }
 
   resetCalibration(): void {
+    this.resetCardinalInput()
     this.calibrationActive = false
     this.calibrated = false
     this.zeroAngleX = 0
@@ -107,16 +113,25 @@ export class MotionProcessor {
     }
 
     const motion = this.getRelativeMotion(frame)
+    // ROM 继续读取实际相对角度，游戏和实时轨迹共享校正后的输入。
+    let { horizontalDeg, verticalDeg } = motion
+    if (connected && frame.stabilizeCardinalInput) {
+      const input = this.lastStabilized?.frame === frame
+        ? this.lastStabilized : { frame, ...this.cardinalInput.apply(horizontalDeg, verticalDeg) }
+      this.lastStabilized = input
+      horizontalDeg = input.x
+      verticalDeg = input.y
+    } else if (this.lastStabilized) this.resetCardinalInput()
 
     return {
       x: this.normalizeSigned(
-        motion.horizontalDeg,
+        horizontalDeg,
         this.config.horizontalDeadZone,
         this.config.range.leftMax,
         this.config.range.rightMax,
       ),
       y: this.normalizeSigned(
-        motion.verticalDeg,
+        verticalDeg,
         this.config.verticalDeadZone,
         this.config.range.backwardMax,
         this.config.range.forwardMax,
@@ -125,6 +140,12 @@ export class MotionProcessor {
       calibrated: true,
       timestamp: frame.timestamp,
     }
+  }
+
+  /** 开始新的中心校准或离开背面安装输入时，不沿用上一个动作的方向。 */
+  private resetCardinalInput(): void {
+    this.cardinalInput.reset()
+    this.lastStabilized = undefined
   }
 
   private consumeCalibration(frame: SensorFrame): void {

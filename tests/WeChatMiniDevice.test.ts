@@ -95,6 +95,21 @@ describe('微信设备协调器', () => {
     expect(env.store.set).not.toHaveBeenCalled()
   })
 
+  it('扫描选择的新方向随绑定保存，重选同一设备保留原方向', async () => {
+    const env = setup(null)
+    env.show()
+    await env.coordinator.initialize()
+    await env.idle()
+    const owner = Symbol('设备选择')
+    await env.coordinator.select(first, owner, 'back-up')
+    expect(env.sensor.connect).toHaveBeenCalledExactlyOnceWith(first.id, 'back-up')
+    expect(env.readBinding()?.mountingMode).toBe('back-up')
+    // 默认的正面选项只供新绑定使用，重选当前设备不能覆盖用户设置。
+    await env.coordinator.select(first, owner, 'front-up')
+    expect(env.sensor.connect).toHaveBeenCalledTimes(1)
+    expect(env.readBinding()?.mountingMode).toBe('back-up')
+  })
+
   it('匹配不到绑定时只使用原有有限重试，保留待用户处理状态', async () => {
     const env = setup()
     env.sensor.scan.mockResolvedValue([second])

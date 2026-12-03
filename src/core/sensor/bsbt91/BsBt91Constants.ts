@@ -12,6 +12,8 @@ export const BS_BT91 = {
 export const BS_BT91_REGISTER = {
   save: 0x00,
   rate: 0x03,
+  // 0x00 是水平安装，0x01 是竖直安装。两种外壳朝向都用 0x00。
+  orient: 0x23,
   battery: 0x64,
   version: 0x2e,
   quaternion: 0x51,

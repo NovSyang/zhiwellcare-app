@@ -4,6 +4,7 @@ import { matchBoundDevice } from './DeviceBinding'
 import type { SensorDevice } from './SensorDevice'
 import type { ConnectionOperation } from './ConnectionOperation'
 import { isTerminalSensorTransportError } from './SensorTransportError'
+import type { SensorMountingMode } from './SensorMountingMode'
 
 /** 自动恢复连接的独立状态，不与底层 BLE 状态混在一起。 */
 export type ReconnectState = 'idle' | 'reconnecting' | 'waiting-user'
@@ -27,7 +28,8 @@ export interface SensorConnectionSnapshot {
 /** 连接管理实际需要的最小传感器能力，便于独立单元测试。 */
 export interface SensorConnectionPort {
   scan(): Promise<SensorDevice[]>
-  connect(deviceId: string): Promise<void>
+  /** 返回实际使用的安装模式，未启用适配的平台可沿用 void。 */
+  connect(deviceId: string, mountingMode?: SensorMountingMode): Promise<SensorMountingMode | void>
   disconnect(): Promise<void>
   resetCalibration(): void
   onSnapshot(callback: (snapshot: Pick<SensorRuntimeSnapshot, 'state'>) => void): () => void
@@ -95,10 +97,10 @@ export class SensorConnectionManager {
   }
 
   /** 首次选择设备时保存绑定；页面无需直接调用底层传感器连接。 */
-  async connect(device: SensorDevice): Promise<void> {
+  async connect(device: SensorDevice, mountingMode?: SensorMountingMode): Promise<void> {
     const workflowId = this.beginWorkflow('switch-device')
     try {
-      await this.connectAndSave(device, workflowId)
+      await this.connectAndSave(device, workflowId, mountingMode)
     } catch (error) {
       // 连接失败后结束忙碌状态，允许用户再次选择设备。
       if (this.isWorkflowCurrent(workflowId)) this.finishWaitingUser('连接失败，请重新选择设备。')
@@ -174,7 +176,7 @@ export class SensorConnectionManager {
   }
 
   /** 选择新设备后才断开旧设备，失败时保留旧绑定并尝试恢复旧设备。 */
-  async switchDevice(device: SensorDevice, restorePrevious = true): Promise<void> {
+  async switchDevice(device: SensorDevice, restorePrevious = true, mountingMode?: SensorMountingMode): Promise<void> {
     const oldBinding = this.binding ? { ...this.binding } : null
     const workflowId = this.beginWorkflow('switch-device')
     try {
@@ -187,7 +189,7 @@ export class SensorConnectionManager {
         }
       }
       if (!this.isWorkflowCurrent(workflowId)) return
-      await this.connectAndSave(device, workflowId)
+      await this.connectAndSave(device, workflowId, mountingMode)
     } catch (error) {
       // 后台或主动断开已取消本次切换时，旧任务不得发起重连。
       if (!this.isWorkflowCurrent(workflowId)) throw error
@@ -259,8 +261,9 @@ export class SensorConnectionManager {
         if (!this.isWorkflowCurrent(workflowId)) return
         const binding: DeviceBinding | null = this.binding
         const device: SensorDevice | null = binding ? this.matchDevice(binding, devices) : null
-        if (!device) continue
-        await this.connectAndSave(device, workflowId)
+        if (!binding || !device) continue
+        // 启动、掉线、主动重连和失败回退都用已保存的安装方向。
+        await this.connectAndSave(device, workflowId, binding.mountingMode)
         return
       } catch (error) {
         if (!this.isWorkflowCurrent(workflowId)) return
@@ -287,13 +290,17 @@ export class SensorConnectionManager {
     return workflowId
   }
 
-  private async connectAndSave(device: SensorDevice, workflowId: number): Promise<void> {
+  private async connectAndSave(device: SensorDevice, workflowId: number, mountingMode?: SensorMountingMode): Promise<void> {
     this.attemptNumber = 1
     this.retryIndex = 0
     this.publish()
-    await this.sensor.connect(device.id)
+    const appliedMode = mountingMode === undefined
+      ? await this.sensor.connect(device.id)
+      : await this.sensor.connect(device.id, mountingMode)
     if (!this.isWorkflowCurrent(workflowId)) return
-    const binding = { deviceId: device.id, address: device.address, name: device.name, updatedAt: Date.now() }
+    // 连接成功后才保存，透传设备以实际协议返回的方向为准。
+    const binding: DeviceBinding = { deviceId: device.id, address: device.address, name: device.name, updatedAt: Date.now() }
+    if (appliedMode || mountingMode) binding.mountingMode = appliedMode || mountingMode
     try {
       await this.writeBinding(async () => {
         if (!this.isWorkflowCurrent(workflowId)) return
