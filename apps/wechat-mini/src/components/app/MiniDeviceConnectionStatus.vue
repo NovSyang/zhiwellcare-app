@@ -5,7 +5,7 @@ import { miniSafety, navigateMini } from '../../app/MiniPageSafety'
 import { presentDeviceStatus } from '../../app/MiniDeviceStatusPresentation'
 import {
   connectionSnapshot, deviceState, deviceBusy, foreground, interactionsBlocked, sensorSnapshot,
-  confirmForgetTrainingDevice, reconnectTrainingDevice,
+  confirmForgetTrainingDevice, reconnectTrainingDevice, trainingDeviceLabel,
 } from '../../app/MiniServices'
 import MiniDeviceBattery from './MiniDeviceBattery.vue'
 import MiniDeviceSwitchDialog from '../device/MiniDeviceSwitchDialog.vue'
@@ -66,7 +66,7 @@ watch(foreground, (active) => { if (!active) close() }, { flush: 'sync' })
     <template v-if="mode === 'menu'">
       <view class="mini-device-menu-mask" @tap="close" />
       <view class="mini-device-menu">
-        <text class="mini-card-title mini-device-name">{{ binding?.name || '未绑定设备' }}</text>
+        <text class="mini-card-title mini-device-name">{{ trainingDeviceLabel || '未绑定设备' }}</text>
         <text class="mini-description">{{ status.label }}{{ status.calibrationLabel ? ' · ' + status.calibrationLabel : '' }}</text>
         <text v-if="status.showBattery" class="mini-description">电量 {{ status.batteryPercent == null ? '读取中' : status.batteryPercent + '%' }}</text>
         <text v-if="status.connected && deviceState.action === 'scanning'" class="mini-description">正在查找其他设备</text>

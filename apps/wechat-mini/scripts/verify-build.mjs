@@ -3,14 +3,24 @@ import console from 'node:console'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { fileURLToPath, URL } from 'node:url'
+import { verifyEntryRuntime } from './verify-entry-runtime.mjs'
 
 const output = fileURLToPath(new URL('../dist/', import.meta.url))
 const app = JSON.parse(readFileSync(join(output, 'app.json'), 'utf8'))
 const project = JSON.parse(readFileSync(join(output, 'project.config.json'), 'utf8'))
 const packages = app.subPackages ?? []
 const routes = [...app.pages, ...packages.flatMap(({ root, pages }) => pages.map((page) => `${root}/${page}`))]
-const common = readFileSync(join(output, 'common.js'), 'utf8')
 const appEntry = readFileSync(join(output, 'app.js'), 'utf8')
+// 从实际 App 入口读取同一次构建的脚本路径，确认所有页面均使用这组依赖。
+const shared = [...appEntry.matchAll(/require\("\.\/((?:common|vendors|taro|runtime)\.([0-9a-f]{12})\.js)"\)/g)]
+assert.equal(shared.length, 4, '应用入口缺少共享脚本')
+assert.equal(new Set(shared.map(([, , revision]) => revision)).size, 1, '应用入口混用了不同构建的共享脚本')
+const sharedFiles = shared.map(([, filename]) => filename)
+const commonFile = sharedFiles.find((filename) => filename.startsWith('common.'))
+assert.ok(commonFile, '应用入口缺少公共模块脚本')
+const common = readFileSync(join(output, commonFile), 'utf8')
+const chunkQueue = `zhiwellcareMiniChunks_${shared[0][2]}`
+assert.ok(common.includes(chunkQueue), '公共模块未使用对应构建的队列')
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const lockfile = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'))
 
@@ -28,6 +38,17 @@ assert.match(appEntry, /\nApp\(__wechatEntryOptions\);\s*$/, '应用入口缺少
 // 公开版本只注册活动范围向导，设备页有连接和校准功能。
 const diagnosticDirectory = 'features/settings/sensor-debug/'
 assert.ok(!routes.some((route) => route.startsWith(diagnosticDirectory)), '仍在注册旧传感器调试页')
+
+// 两个设备入口使用同一个型号选择器，旧安装方向文案不得出现在用户界面。
+for (const page of ['pages/device/index.vue', 'components/device/MiniDeviceSwitchDialog.vue', 'components/device/MiniSensorProductPicker.vue']) {
+  const source = readFileSync(new URL(`../src/${page}`, import.meta.url), 'utf8')
+  assert.doesNotMatch(source, /MiniMountingModePicker|正面|背面|朝上|front-up|back-up|ORIENT/, page)
+}
+// 生产压缩器可能将中文写成 Unicode 转义，按显示文字校验。
+const localizedCommon = common.replace(/\\u([0-9a-f]{4})/gi, (_, value) => String.fromCharCode(Number.parseInt(value, 16)))
+for (const label of ['不倒翁手腕训练仪', '分指板手腕训练仪', '选择设备型号']) {
+  assert.ok(localizedCommon.includes(label), `主包缺少设备型号选项 ${label}`)
+}
 
 // 版本来自小程序独立清单，锁文件与实际注入的构建号保持一致。
 assert.match(manifest.version, /^\d+\.\d+\.\d+$/)
@@ -47,6 +68,15 @@ assert.ok(compiledScrollProps.some((props) => /["']scroll-y["']\s*:\s*(?:true|!0
   '编译后的 Vue 正文没有给 scroll-y 传入 true')
 const nativeTemplates = readFileSync(join(output, 'base.wxml'), 'utf8')
 assert.match(nativeTemplates, /<scroll-view\b[^>]*\bscroll-y="\{\{[^"]+\}\}"/, '缺少绑定 scroll-y 的原生模板')
+// 型号弹窗用原生按钮状态提供按压反馈，提示文字和样式都应进入打包产物。
+assert.match(nativeTemplates, /<button\b[^>]*\bhover-class="\{\{[^"]+\}\}"/, '缺少原生按钮的按压样式绑定')
+assert.match(common, /["']hover-class["']\s*:\s*["']mini-sensor-product-pressed["']/, '型号按钮未传入按压样式')
+assert.match(readFileSync(join(output, 'common.wxss'), 'utf8'), /\.mini-sensor-product-pressed\s*\{[^}]*transform:/, '缺少型号弹窗的按压样式')
+assert.doesNotMatch(localizedCommon, /完成绑定/, '仍在使用旧绑定按钮文案')
+// 设备页使用专用类覆盖层级，避免 scoped 把属性选择器带到微信原生页面样式。
+const deviceStyles = readFileSync(join(output, 'pages/device/index.wxss'), 'utf8')
+assert.match(deviceStyles, /\.mini-product-dialog-mask\s*\{[^}]*z-index:\s*11\b/, '设备页遮罩层级缺失')
+assert.doesNotMatch(deviceStyles, /\[data-v-/, '设备页仍含微信样式编译器不允许的作用域属性选择器')
 for (const [name, css] of [
   ['源样式', readFileSync(new URL('../src/app.css', import.meta.url), 'utf8')],
   ['生产 WXSS', readFileSync(join(output, 'app-origin.wxss'), 'utf8')],
@@ -112,7 +142,9 @@ for (const page of ['pages/shop/index.vue', 'features/content/goods/index.vue'])
   assert.match(source, /import GoodsCover from ['"][^'"]*\/GoodsCover\.vue['"]/, page)
   assert.match(source, /<GoodsCover\b/, page)
   assert.doesNotMatch(source, /<image\b/, page)
+  assert.match(source, /演示价\s+¥\{\{\s*product\.price\s*\}\}\/\{\{\s*product\.priceUnit\s*\}\}/, page)
 }
+assert.match(common, /(?:\bprice|"price"):\s*680\b/, '小程序目标商品的演示价未写入主包')
 
 // 检查实际生成的局部方向配置，五个 Tab 继续使用默认方向。
 const immersiveRoutes = [
@@ -155,7 +187,13 @@ for (const route of routes) {
   }
   const entry = readFileSync(join(output, `${route}.js`), 'utf8')
   assert.match(entry, /\nPage\(__wechatEntryOptions\);\s*$/, `${route} 缺少顶层 Page 注册调用`)
+  assert.ok(entry.includes(chunkQueue), `${route} 未使用对应构建的模块队列`)
+  const projectRoot = '../'.repeat(route.split('/').length - 1)
+  for (const file of sharedFiles) {
+    assert.ok(entry.includes(`require("${projectRoot}${file}")`), `${route} 未加载本次构建的 ${file}`)
+  }
 }
+await verifyEntryRuntime(output, routes)
 
 const sizes = new Map([['主包', 0], ...packages.map(({ root }) => [root, 0])])
 for (const file of readdirSync(output, { recursive: true, withFileTypes: true })) {

@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useDidHide, useUnload } from '@tarojs/taro'
-import { DEFAULT_SENSOR_MOUNTING_MODE, type SensorConnectionState, type SensorDevice, type SensorMountingMode } from '@/shared/core'
+import type { SensorConnectionState, SensorDevice, SensorProductType } from '@/shared/core'
 import {
-  connectionSnapshot, deviceBusy, deviceState, foreground, interactionsBlocked, miniDeviceCoordinator,
+  connectionSnapshot, deviceBusy, deviceState, foreground, interactionsBlocked,
   readyForTraining, reconnectTrainingDevice, scanTrainingDevices, selectTrainingDevice,
   sensorSnapshot, startTrainingCalibration, cancelTrainingCalibration, disconnectTrainingDevice, confirmForgetTrainingDevice,
+  cancelProductSelection, completeProductSelection, confirmRebindTrainingProduct, trainingDeviceLabel,
 } from '../../app/MiniServices'
 import { useMiniTabPage } from '../../app/MiniPageSafety'
 import MiniPageHeader from '../../components/app/MiniPageHeader.vue'
 import MiniTabScrollBody from '../../components/app/MiniTabScrollBody.vue'
-import MiniMountingModePicker from '../../components/device/MiniMountingModePicker.vue'
+import MiniSensorProductPicker from '../../components/device/MiniSensorProductPicker.vue'
 
 defineOptions({ name: 'DevicePage' })
 const { viewport, scrollStyle, fallbackPageScroll } = useMiniTabPage('pages/device/index')
@@ -24,22 +25,15 @@ const candidates = ref<SensorDevice[]>([])
 const busy = ref(false)
 const error = ref('')
 const scanned = ref(false)
-const mountingMode = ref<SensorMountingMode>(DEFAULT_SENSOR_MOUNTING_MODE)
 const binding = computed(() => connectionSnapshot.value.binding)
 const state = computed(() => sensorSnapshot.value?.state ?? 'idle')
 // DongJing 欧拉角协议没有电量字段，设备页只显示实际采样频率。
 const showBattery = computed(() => sensorSnapshot.value?.orientationProtocol !== 'dongjing')
-const mountingStatus = computed(() => sensorSnapshot.value?.bsBt91Mounting)
-// 固件的水平配置与外壳正反独立，读取失败或配置异常时提供诊断。
-const orientLabel = computed(() => {
-  const orient = mountingStatus.value?.orient
-  if (orient === undefined) return ''
-  if (orient === null) return '未读到固件安装配置，请核对设备为水平安装。'
-  if (orient === 0) return '固件配置为水平安装（ORIENT 0x00）'
-  return `固件安装配置 ORIENT 为 0x${orient.toString(16).toUpperCase().padStart(2, '0')}，请核对水平安装配置（0x00）。`
-})
 const disabled = computed(() => busy.value || interactionsBlocked.value || deviceBusy.value || deviceState.value.calibrating)
 const owner = Symbol('设备页连接')
+// 页头的换机弹窗和设备页共用协调器，本页只展示自己发起的确认。
+const productChoice = computed(() => deviceState.value.productChoice?.owner === owner ? deviceState.value.productChoice : null)
+const canRebind = computed(() => state.value === 'connected' && binding.value?.protocol === 'bs-bt91')
 let revision = 0
 
 // Tab 隐藏后丢弃旧扫描结果，并取消尚未提交的设备选择。
@@ -48,8 +42,7 @@ function leave() {
   busy.value = false
   candidates.value = []
   scanned.value = false
-  mountingMode.value = DEFAULT_SENSOR_MOUNTING_MODE
-  miniDeviceCoordinator.cancelSelection(owner)
+  cancelProductSelection(owner)
 }
 useDidHide(leave)
 useUnload(leave)
@@ -62,7 +55,9 @@ async function run(action: (current: () => boolean) => unknown, canInterrupt = f
   busy.value = true
   error.value = ''
   try { await action(current) } catch (failure) {
-    if (current()) error.value = failure instanceof Error ? failure.message : '操作失败，请重试。'
+    if (current() && !(failure instanceof Error && failure.message === '设备操作已取消。')) {
+      error.value = failure instanceof Error ? failure.message : '操作失败，请重试。'
+    }
   } finally { if (current()) busy.value = false }
 }
 
@@ -78,14 +73,14 @@ function scan() {
 
 function connect(device: SensorDevice) {
   void run(async (current) => {
-    await selectTrainingDevice(device, owner, mountingMode.value)
+    await selectTrainingDevice(device, owner)
     if (!current()) return
     candidates.value = []
     scanned.value = false
-    mountingMode.value = DEFAULT_SENSOR_MOUNTING_MODE
   })
 }
 
+function confirmProduct(productType: SensorProductType) { completeProductSelection(productType, owner) }
 </script>
 
 <template>
@@ -95,15 +90,11 @@ function connect(device: SensorDevice) {
     </view>
     <MiniTabScrollBody :fallback="fallbackPageScroll" :scroll-style="scrollStyle">
         <view class="mini-card">
-          <text class="mini-card-title">{{ binding?.name ?? '腕部训练设备' }}</text>
-          <text class="mini-description">{{ readyForTraining ? '已完成中心校准，可开始训练' : labels[state] }}</text>
+          <text class="mini-card-title">{{ trainingDeviceLabel ?? '腕部训练设备' }}</text>
+          <text class="mini-description">{{ productChoice ? '待确认设备型号' : readyForTraining ? '已完成中心校准，可开始训练' : labels[state] }}</text>
           <text v-if="state === 'connected'" class="mini-description">
             数据 {{ sensorSnapshot?.rateHz ?? 0 }} Hz<text v-if="showBattery"> · 电量 {{ sensorSnapshot?.battery.percent == null ? '读取中' : sensorSnapshot.battery.percent + '%' }}</text>
           </text>
-          <text v-if="mountingStatus" class="mini-description">
-            安装方向 · {{ mountingStatus.mode === 'back-up' ? '黑色背面朝上' : '橙色正面朝上' }}
-          </text>
-          <text v-if="orientLabel" :class="mountingStatus?.orient === 0 ? 'mini-description' : 'mini-error'">{{ orientLabel }}</text>
           <text v-if="connectionSnapshot.message" class="mini-description">{{ connectionSnapshot.message }}</text>
           <text v-if="error || deviceState.error" class="mini-error">{{ error || deviceState.error }}</text>
           <text v-if="deviceState.policyNeedsRepair" class="mini-description">请手动连接设备以恢复自动重连设置。</text>
@@ -112,7 +103,8 @@ function connect(device: SensorDevice) {
           </button>
           <button v-if="deviceState.calibrating" :disabled="interactionsBlocked" @tap="run(cancelTrainingCalibration, true)">取消校准</button>
           <text v-if="state === 'connected'" class="mini-description">校准时将设备放在自然中心位置并保持静止。</text>
-          <button v-if="binding && state !== 'connected'" :disabled="disabled" @tap="run(() => reconnectTrainingDevice())">重连已绑定设备</button>
+          <button v-if="binding && state !== 'connected'" :disabled="disabled" @tap="run(() => reconnectTrainingDevice(undefined, owner))">重连已绑定设备</button>
+          <button v-if="canRebind" :disabled="disabled" @tap="run((current) => confirmRebindTrainingProduct(owner, current))">重新绑定设备型号</button>
           <button v-if="state === 'connected' || (binding && deviceBusy)" :disabled="interactionsBlocked || deviceState.action === 'disconnecting' || deviceState.action === 'forgetting'" @tap="run(disconnectTrainingDevice, true)">断开设备</button>
           <button v-if="binding" :disabled="disabled" @tap="run(confirmForgetTrainingDevice)">忘记设备</button>
         </view>
@@ -122,11 +114,20 @@ function connect(device: SensorDevice) {
           <text class="mini-description">支持 BS-BT91 和通过 BLE 串口透传连接的 DongJing-S/N。</text>
           <button class="mini-primary" :disabled="disabled" @tap="scan">{{ state === 'connected' ? '查找其他设备' : '扫描蓝牙设备' }}</button>
           <text v-if="scanned && !candidates.length" class="mini-description">暂未发现训练设备。请确认设备已开机并靠近手机。</text>
-          <MiniMountingModePicker v-if="candidates.length" v-model="mountingMode" :disabled="disabled" />
           <button v-for="device in candidates" :key="device.id" :disabled="disabled" @tap="connect(device)">
             {{ device.name }} · {{ device.id.slice(-8) }}
           </button>
         </view>
     </MiniTabScrollBody>
+    <view v-if="productChoice" class="mini-device-dialog-mask mini-product-dialog-mask">
+      <view class="mini-device-dialog" role="dialog" aria-label="选择设备型号">
+        <MiniSensorProductPicker :submitting="productChoice.submitting" @confirm="confirmProduct" @cancel="cancelProductSelection(owner)" />
+      </view>
+    </view>
   </view>
 </template>
+
+<style>
+/* 使用设备页专用类，避免生成微信样式编译器会标记的作用域属性选择器。 */
+.mini-product-dialog-mask { z-index: 11; }
+</style>

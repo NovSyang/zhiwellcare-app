@@ -2,7 +2,7 @@
 import { computed, ref, shallowRef } from 'vue'
 import Taro, { useDidHide, useDidShow, useUnload } from '@tarojs/taro'
 import type { MotionProfile } from '@/shared/core'
-import { connectionSnapshot, initializeMiniServices, interactionsBlocked, motionProfileService } from '../../../app/MiniServices'
+import { initializeMiniServices, interactionsBlocked, motionProfileService, trainingDeviceLabel } from '../../../app/MiniServices'
 import { navigateMini, withMiniOperationLock } from '../../../app/MiniPageSafety'
 import MiniRangeValues from '../../../components/calibration/MiniRangeValues.vue'
 
@@ -67,7 +67,7 @@ async function reset() {
   <view class="mini-page">
     <view class="mini-card">
       <text class="mini-card-title">设备管理</text>
-      <text class="mini-description">当前设备 {{ connectionSnapshot.binding?.name || '未绑定' }}</text>
+      <text class="mini-description">当前设备 {{ trainingDeviceLabel || '未绑定' }}</text>
       <button :disabled="working || interactionsBlocked" @tap="open(true)">前往设备管理</button>
     </view>
     <view class="mini-card">

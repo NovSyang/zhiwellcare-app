@@ -2,8 +2,10 @@ import Taro from '@tarojs/taro'
 import { createPinia, defineStore, storeToRefs } from 'pinia'
 import { computed, shallowRef } from 'vue'
 import {
-  CatalogService, CourseCheckins, createSensorServices, type SensorDevice, type SensorMountingMode, type SensorRuntimeSnapshot,
+  CatalogService, CourseCheckins, createSensorServices, getSensorProductLabel,
+  type SensorDevice, type SensorProductType, type SensorRuntimeSnapshot,
 } from '@/shared/core'
+import { isConfirmedProductBinding } from '../../../../src/core/sensor/SensorProductBindingRepository'
 import { WeChatBleTransport } from '../platform/ble/WeChatBleTransport'
 import { WeChatStorageStore } from '../platform/WeChatStorageStore'
 import { WeChatCatalogSource } from '../platform/WeChatCatalogSource'
@@ -24,11 +26,12 @@ export const courseCheckins = new CourseCheckins(miniStorage)
 const { connectionManager, motionProfileService, sensorService } = createSensorServices(
   transport,
   miniStorage,
-  // 微信返回的设备 ID 不跨手机推断，重连只匹配本机已绑定的 ID。
-  (binding, devices) => devices.find(({ id }) => id === binding.deviceId) ?? null,
+  undefined,
   () => miniDeviceCoordinator.onDrop(),
   // BS-BT91 双安装方向只在小程序启用。
   true,
+  // 协议初始化完成后再向发起连接的页面请求型号。
+  () => miniDeviceCoordinator.chooseProduct(),
 )
 // 仅配置正式 HTTPS 目录地址时启动 HTTP；本地目录仍可离线使用。
 const catalogBase = __MINI_CATALOG_BASE_URL__
@@ -94,6 +97,7 @@ const useMiniRuntimeStore = defineStore('mini-runtime', () => {
   const deviceBusy = computed(() => deviceState.value.action !== 'idle' || connectionSnapshot.value.operation !== 'idle')
   const interactionsBlocked = computed(() => !foreground.value || updateState.value.applying || updateState.value.promptOpen)
   const readyForTraining = computed(() => foreground.value
+    && !deviceBusy.value
     && !deviceState.value.calibrating
     && sensorSnapshot.value?.state === 'connected'
     && sensorSnapshot.value.gameInput.connected
@@ -102,6 +106,14 @@ const useMiniRuntimeStore = defineStore('mini-runtime', () => {
 })
 export const { foreground, deviceState, deviceBusy, interactionsBlocked, sensorSnapshot, connectionSnapshot, updateState, version, readyForTraining } =
   storeToRefs(useMiniRuntimeStore(miniPinia))
+
+/** 只有确认且一致的型号才作为用户可见的绑定名称。 */
+export const trainingDeviceLabel = computed(() => {
+  const binding = connectionSnapshot.value.binding
+  // 旧的透传设备也曾保存缺省模式，协议确认前仍显示原蓝牙名称。
+  return (binding?.protocol === 'bs-bt91' && isConfirmedProductBinding(binding)
+    ? getSensorProductLabel(binding.productType) : undefined) ?? binding?.name
+})
 
 miniDeviceCoordinator.onChanged((snapshot) => { deviceState.value = snapshot })
 miniUpdateService.onChanged((snapshot) => { updateState.value = snapshot })
@@ -126,14 +138,31 @@ sensorService.onSnapshot((snapshot) => {
 
 export const initializeMiniServices = () => miniDeviceCoordinator.initialize()
 export const scanTrainingDevices = () => miniDeviceCoordinator.scan()
-/** 新绑定时将页面选中的安装方向传给全局设备动作。 */
-export const selectTrainingDevice = (device: SensorDevice, owner?: symbol, mountingMode?: SensorMountingMode) =>
-  miniDeviceCoordinator.select(device, owner, mountingMode)
-export const reconnectTrainingDevice = (requiredId?: string) => miniDeviceCoordinator.reconnect(requiredId)
+/** 页面只提交蓝牙设备和产品型号，方向由共享映射决定。 */
+export const selectTrainingDevice = (device: SensorDevice, owner: symbol) => miniDeviceCoordinator.select(device, owner)
+export const completeProductSelection = (productType: SensorProductType, owner: symbol) =>
+  miniDeviceCoordinator.completeProductSelection(productType, owner)
+export const cancelProductSelection = (owner: symbol) => miniDeviceCoordinator.cancelSelection(owner)
+export const reconnectTrainingDevice = (requiredId?: string, owner?: symbol) => miniDeviceCoordinator.reconnect(requiredId, owner)
 export const disconnectTrainingDevice = () => miniDeviceCoordinator.disconnect()
 export const startTrainingCalibration = () => miniDeviceCoordinator.startCalibration()
 export const cancelTrainingCalibration = () => miniDeviceCoordinator.cancelCalibration()
 export const invalidateTrainingCalibration = () => miniDeviceCoordinator.invalidateCalibration()
+
+/** 重新选型需要确认，离开设备页后不再打开选择窗口。 */
+export function confirmRebindTrainingProduct(owner: symbol, current: () => boolean): Promise<void> {
+  return withMiniOperationLock('重新绑定设备型号', async () => {
+    const id = connectionSnapshot.value.binding?.deviceId
+    if (!id || !foreground.value || deviceBusy.value) return
+    const { confirm } = await Taro.showModal({
+      title: '重新绑定设备型号',
+      content: '确认新的设备型号后，需要重新校准中心。',
+    })
+    if (confirm && current() && foreground.value && connectionSnapshot.value.binding?.deviceId === id) {
+      await miniDeviceCoordinator.rebindProduct(owner)
+    }
+  })
+}
 
 export function confirmForgetTrainingDevice(): Promise<void> {
   return withMiniOperationLock('忘记设备确认', async () => {

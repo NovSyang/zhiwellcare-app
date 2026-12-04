@@ -1,4 +1,5 @@
-import { resolve } from 'node:path'
+import { createHash } from 'node:crypto'
+import { posix, resolve } from 'node:path'
 import { readFileSync } from 'node:fs'
 import { defineConfig } from '@tarojs/cli'
 import type { Compiler } from 'webpack'
@@ -24,8 +25,10 @@ if (dongJingUuids && (extraUuids.length || ![serviceUuid, notifyUuid, writeUuid]
 type InstantiateEntry = (source: string, entry: string) => string
 
 const wechatEntryOptions = '__wechatEntryOptions'
+const webpackChunkGlobal = 'zhiwellcareMiniChunks'
+const sharedScripts = ['common', 'vendors', 'taro', 'runtime']
 
-/** 先创建 Taro 配置，再在入口文件顶层注册，让微信把生命周期关联到对应页面。 */
+/** 应用和页面先加载同一版共享模块，再在入口文件顶层注册微信生命周期。 */
 class WeChatEntryRegistrationPlugin {
   apply(compiler: Compiler): void {
     const name = 'WeChatEntryRegistrationPlugin'
@@ -33,14 +36,43 @@ class WeChatEntryRegistrationPlugin {
     compiler.hooks.thisCompilation.tap(name, (compilation) => {
       // 压缩完成后追加原生调用，保留它在 webpack 回调外的位置。
       compilation.hooks.processAssets.tap({ name, stage: Compilation.PROCESS_ASSETS_STAGE_OPTIMIZE_SIZE + 1 }, () => {
+        const chunkGlobal = JSON.stringify(webpackChunkGlobal)
+        const chunks = compilation.getAssets().filter(({ name, source }) =>
+          name.endsWith('.js') && source.source().toString().includes(chunkGlobal))
+        const names = chunks.map(({ name }) => name).sort()
+        const hash = createHash('sha256')
+        for (const name of names) hash.update(name).update(compilation.getAsset(name)!.source.source())
+        const revision = hash.digest('hex').slice(0, 12)
+        const currentGlobal = JSON.stringify(`${webpackChunkGlobal}_${revision}`)
+        // 路径和模块队列同时区分构建，旧缓存即使声明了同名 chunk ID 也不会参与当前注册。
+        for (const { name, source } of chunks) {
+          compilation.updateAsset(name, new sources.RawSource(source.source().toString().replaceAll(chunkGlobal, currentGlobal)))
+        }
+
+        const filenames = sharedScripts.map((name) => {
+          const original = `${name}.js`
+          if (!compilation.getAsset(original)) throw new Error(`微信小程序缺少共享脚本 ${original}`)
+          const filename = `${name}.${revision}.js`
+          compilation.renameAsset(original, filename)
+          return filename
+        })
+
         for (const entry of compilation.entrypoints.keys()) {
           const asset = compilation.getAsset(`${entry}.js`)
           if (!asset?.source.source().includes(wechatEntryOptions)) continue
 
           const register = entry === 'app' ? 'App' : 'Page'
-          // var 在文件执行前就已声明，放在末尾可以保留开头的严格模式指令。
+          const sharedImports = filenames.map((filename) => {
+            const path = posix.relative(posix.dirname(entry), filename)
+            return `require(${JSON.stringify(path.startsWith('.') ? path : `./${path}`)});`
+          }).join('')
+          const source = asset.source.source().toString()
+            // App 的固定路径由 Taro 自动添加，统一换成本次构建的文件名。
+            .replace(/\brequire\(["']\.\/(?:common|vendors|taro|runtime)(?:\.js)?["']\)[,;]\s*/g, '')
+            .replace(/^(?:"use strict";)?/, (directive) => `${directive}${sharedImports}`)
+          // var 在文件执行前声明，原生注册仍然处于 Webpack 回调之外。
           compilation.updateAsset(asset.name, new sources.ConcatSource(
-            asset.source, `\nvar ${wechatEntryOptions};\n${register}(${wechatEntryOptions});\n`,
+            source, `\nvar ${wechatEntryOptions};\n${register}(${wechatEntryOptions});\n`,
           ))
         }
       })
@@ -88,9 +120,14 @@ export default defineConfig({
     '@/shared/kart': resolve(sharedKart, 'shared.ts'),
   },
   mini: {
+    // 在小程序配置中跳过 Taro 的开工前清空，构建期间继续提供上一轮完整产物。
+    output: { clean: false },
     // 外部文件不在小程序的 src 目录内，需明确交给 Taro 编译。
     compile: { include: [sharedCore, sharedData, sharedTargetReach, sharedTrajectory, sharedRiver, sharedKart] },
     webpackChain(chain) {
+      // 只在输出阶段清理已移除的产物，保留工具使用的项目配置文件。
+      chain.output.set('clean', { keep: /^project(?:\.private)?\.config\.json$/ })
+      chain.output.set('chunkLoadingGlobal', webpackChunkGlobal)
       chain.plugin('miniPlugin').tap(([options, ...rest]) => {
         const loaderMeta = options.loaderMeta ?? {}
         const previous = loaderMeta.modifyInstantiate as InstantiateEntry | undefined

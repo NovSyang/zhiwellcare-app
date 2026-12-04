@@ -11,6 +11,8 @@ interface Input {
   connection: SensorConnectionSnapshot
   sensor?: SensorRuntimeSnapshot
   error?: string
+  /** 选择型号期间已经完成 BLE 初始化。 */
+  productChoice?: unknown
 }
 
 /** 设备身份、连接阶段和电量只从真实快照派生。 */
@@ -30,6 +32,7 @@ export function presentDeviceStatus(input: Input) {
   if (!foreground) return { ...base, label: '设备未连接', tone: 'offline' }
   if (action === 'suspending' || action === 'disconnecting' || action === 'forgetting') return { ...base, label: '正在断开', tone: 'pending' }
   if (!initialized) return { ...base, label: input.error ? '读取设备失败' : '正在读取设备', tone: input.error ? 'offline' : 'pending' }
+  if (input.productChoice) return { ...base, label: '待确认设备型号', tone: 'pending' }
   if (action === 'selecting' || connection.operation === 'switch-device') return { ...base, label: '正在更换设备', tone: 'pending' }
   if (action === 'auto-connecting' || action === 'reconnecting' || connection.reconnectState === 'reconnecting') {
     return { ...base, label: '正在重连', tone: 'pending' }

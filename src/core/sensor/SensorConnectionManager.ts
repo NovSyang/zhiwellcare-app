@@ -1,10 +1,12 @@
-import type { SensorRuntimeSnapshot } from './SensorService'
+import type { PendingSensorConnection, SensorRuntimeSnapshot } from './SensorService'
 import type { DeviceBinding, IDeviceBindingRepository } from './DeviceBinding'
 import { matchBoundDevice } from './DeviceBinding'
 import type { SensorDevice } from './SensorDevice'
 import type { ConnectionOperation } from './ConnectionOperation'
 import { isTerminalSensorTransportError } from './SensorTransportError'
 import type { SensorMountingMode } from './SensorMountingMode'
+import { isConfirmedProductBinding, matchProductDevice, type SensorProductBindingRepository } from './SensorProductBindingRepository'
+import { getMountingModeByProduct, type SensorProductType } from './SensorProductType'
 
 /** 自动恢复连接的独立状态，不与底层 BLE 状态混在一起。 */
 export type ReconnectState = 'idle' | 'reconnecting' | 'waiting-user'
@@ -37,6 +39,25 @@ export interface SensorConnectionPort {
 
 type WaitFunction = (milliseconds: number) => Promise<void>
 type MatchDevice = (binding: DeviceBinding, devices: SensorDevice[]) => SensorDevice | null
+type ProductSelection = 'request' | 'require-existing' | 'replace'
+
+interface ProductBindingOptions {
+  repository: Pick<SensorProductBindingRepository, 'find' | 'save'>
+  connectPending: (deviceId: string) => Promise<PendingSensorConnection>
+  chooseProduct: () => Promise<SensorProductType>
+}
+
+/** 自动恢复时没有页面可以接收型号选择，交回设备页手动处理。 */
+class ProductSelectionRequired extends Error {
+  constructor() { super('请在设备页重新选择设备并确认型号。') }
+}
+
+/** 蓝牙建立后的确认或存储异常应交给用户处理，避免重复弹出选择。 */
+class ProductBindingError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : '保存设备型号失败，请重试。', { cause })
+  }
+}
 
 /**
  * 协调设备绑定与异常断线恢复；Transport 仍只负责原生 IPC。
@@ -64,6 +85,8 @@ export class SensorConnectionManager {
     private readonly matchDevice: MatchDevice = matchBoundDevice,
     // 小程序用全局动作协调器接管掉线恢复，APP 继续使用原有默认入口。
     private readonly recoverAfterDrop?: () => void,
+    // APP 仍使用原来的单绑定流程，小程序才启用两阶段保存。
+    private readonly products?: ProductBindingOptions,
   ) {}
 
   async initialize(): Promise<void> {
@@ -148,7 +171,7 @@ export class SensorConnectionManager {
   }
 
   /** 用户主动重连时，已连接设备也会先安全断开后再按完整重试规则连接。 */
-  async reconnectNow(): Promise<void> {
+  async reconnectNow(allowProductSelection = false): Promise<void> {
     if (!this.binding) {
       this.finishWaitingUser('尚未选择训练设备，请点击“更换设备”进行选择。')
       return
@@ -165,7 +188,7 @@ export class SensorConnectionManager {
     }
     if (!this.isWorkflowCurrent(workflowId)) return
     this.sensor.resetCalibration()
-    await this.runBoundDeviceWorkflow('manual-reconnect')
+    await this.runBoundDeviceWorkflow('manual-reconnect', allowProductSelection ? 'request' : 'require-existing')
   }
 
   /** 训练期间异常掉线后自动恢复；调用方不需要自行组合扫描和连接。 */
@@ -176,7 +199,7 @@ export class SensorConnectionManager {
   }
 
   /** 选择新设备后才断开旧设备，失败时保留旧绑定并尝试恢复旧设备。 */
-  async switchDevice(device: SensorDevice, restorePrevious = true, mountingMode?: SensorMountingMode): Promise<void> {
+  async switchDevice(device: SensorDevice, restorePrevious = true, mountingMode?: SensorMountingMode, replaceProduct = false): Promise<void> {
     const oldBinding = this.binding ? { ...this.binding } : null
     const workflowId = this.beginWorkflow('switch-device')
     try {
@@ -189,7 +212,7 @@ export class SensorConnectionManager {
         }
       }
       if (!this.isWorkflowCurrent(workflowId)) return
-      await this.connectAndSave(device, workflowId, mountingMode)
+      await this.connectAndSave(device, workflowId, mountingMode, replaceProduct ? 'replace' : 'request')
     } catch (error) {
       // 后台或主动断开已取消本次切换时，旧任务不得发起重连。
       if (!this.isWorkflowCurrent(workflowId)) throw error
@@ -200,6 +223,15 @@ export class SensorConnectionManager {
       }
       throw error
     }
+  }
+
+  /** 重新选型前保留原绑定，取消或写入失败可按原型号重连。 */
+  async rebindProduct(): Promise<void> {
+    const binding = this.binding
+    if (!this.products || !binding || this.previousState !== 'connected' || binding.protocol !== 'bs-bt91') {
+      throw new Error('请先连接需要重新绑定的腕部训练设备。')
+    }
+    await this.switchDevice({ id: binding.deviceId, address: binding.address, name: binding.name }, false, undefined, true)
   }
 
   /** 供首次设置和更换设备使用的受控扫描，不允许页面直接访问 BLE。 */
@@ -245,7 +277,8 @@ export class SensorConnectionManager {
     if (state === 'disconnected' && this.manualDisconnect) this.manualDisconnect = false
   }
 
-  private async runBoundDeviceWorkflow(operation: Exclude<ConnectionOperation, 'idle' | 'switch-device'>): Promise<void> {
+  private async runBoundDeviceWorkflow(operation: Exclude<ConnectionOperation, 'idle' | 'switch-device'>,
+    selection: ProductSelection = 'require-existing'): Promise<void> {
     if (!this.binding) return
     const workflowId = this.beginWorkflow(operation)
     for (let index = 0; index < CONNECTION_ATTEMPT_DELAYS_MS.length; index += 1) {
@@ -260,14 +293,15 @@ export class SensorConnectionManager {
         const devices = await this.sensor.scan()
         if (!this.isWorkflowCurrent(workflowId)) return
         const binding: DeviceBinding | null = this.binding
-        const device: SensorDevice | null = binding ? this.matchDevice(binding, devices) : null
+        const match = this.products ? matchProductDevice : this.matchDevice
+        const device: SensorDevice | null = binding ? match(binding, devices) : null
         if (!binding || !device) continue
         // 启动、掉线、主动重连和失败回退都用已保存的安装方向。
-        await this.connectAndSave(device, workflowId, binding.mountingMode)
+        await this.connectAndSave(device, workflowId, binding.mountingMode, selection)
         return
       } catch (error) {
         if (!this.isWorkflowCurrent(workflowId)) return
-        if (isTerminalSensorTransportError(error)) {
+        if (error instanceof ProductSelectionRequired || error instanceof ProductBindingError || isTerminalSensorTransportError(error)) {
           this.finishWaitingUser(error.message)
           return
         }
@@ -290,10 +324,16 @@ export class SensorConnectionManager {
     return workflowId
   }
 
-  private async connectAndSave(device: SensorDevice, workflowId: number, mountingMode?: SensorMountingMode): Promise<void> {
+  private async connectAndSave(device: SensorDevice, workflowId: number, mountingMode?: SensorMountingMode,
+    selection: ProductSelection = 'request'): Promise<void> {
     this.attemptNumber = 1
     this.retryIndex = 0
     this.publish()
+    if (this.products) {
+      await this.connectProductAndSave(this.products, device, workflowId, selection)
+      if (this.isWorkflowCurrent(workflowId)) this.finishIdle()
+      return
+    }
     const appliedMode = mountingMode === undefined
       ? await this.sensor.connect(device.id)
       : await this.sensor.connect(device.id, mountingMode)
@@ -314,6 +354,41 @@ export class SensorConnectionManager {
     if (!this.isWorkflowCurrent(workflowId)) return
     this.sensor.resetCalibration()
     this.finishIdle()
+  }
+
+  private async connectProductAndSave(products: ProductBindingOptions, device: SensorDevice,
+    workflowId: number, selection: ProductSelection): Promise<void> {
+    const assertCurrent = () => {
+      if (!this.isWorkflowCurrent(workflowId)) throw new Error('设备操作已取消。')
+    }
+    if (!device.id.trim()) throw new Error('无法确认蓝牙设备身份，请重新扫描。')
+    const connection = await products.connectPending(device.id)
+    try {
+      assertCurrent()
+      const known = products.repository.find(device)
+      const binding: DeviceBinding = {
+        deviceId: device.id, address: device.address ?? known?.address, name: device.name,
+        updatedAt: Date.now(), protocol: connection.protocol,
+      }
+      if (connection.protocol === 'bs-bt91') {
+        const knownProduct = isConfirmedProductBinding(known) ? known.productType : undefined
+        if (selection === 'require-existing' && !knownProduct) throw new ProductSelectionRequired()
+        binding.productType = knownProduct && selection !== 'replace' ? knownProduct : await products.chooseProduct()
+        binding.mountingMode = getMountingModeByProduct(binding.productType)
+      }
+      await this.writeBinding(async () => {
+        assertCurrent()
+        // 同时验证工作流和 BLE 代次；任一过期即回滚存档，训练门保持关闭。
+        await products.repository.save(binding, known?.deviceId, () => {
+          assertCurrent()
+          connection.activate(binding.mountingMode)
+        })
+        this.binding = binding
+      })
+    } catch (error) {
+      if (this.isWorkflowCurrent(workflowId)) await this.sensor.disconnect().catch(() => undefined)
+      throw error instanceof ProductSelectionRequired ? error : new ProductBindingError(error)
+    }
   }
 
   /** 存档串行完成，忘记或切换不会被已经发出的旧写入覆盖。 */

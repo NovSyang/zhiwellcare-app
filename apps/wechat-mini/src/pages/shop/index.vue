@@ -13,7 +13,7 @@ const { viewport, scrollStyle, fallbackPageScroll } = useMiniTabPage('pages/shop
 const category = ref<'all' | 'hardware' | 'service'>('all')
 const products = computed(() => mallGoods.filter((item) => category.value === 'all' || item.kind === category.value))
 
-// 展示原 APP 的产品目录及演示价格，详情只接受已知的商品 ID。
+// 列表和详情都使用小程序商品目录，详情只接受已知的商品 ID。
 function openProduct(id: string) {
   void navigateMini(() => Taro.navigateTo({ url: `/features/content/goods/index?id=${encodeURIComponent(id)}` }))
     .catch(() => Taro.showToast({ title: '暂时无法打开商品详情，请重试。', icon: 'none' }))

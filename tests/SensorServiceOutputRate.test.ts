@@ -184,6 +184,51 @@ describe('SensorService 50Hz initialization', () => {
 })
 
 describe('小程序 BS-BT91 安装方向', () => {
+  it.each([['front-up', 12], ['back-up', 168]] as const)('待激活时拒绝校准，%s 只处理激活后的新帧', async (mode, roll) => {
+    const transport = new ConfigTransport()
+    transport.rateResponses = [0x08]
+    transport.orientResponse = 0
+    const service = new SensorService(transport, undefined, true)
+    const process = vi.spyOn(service.motion, 'process')
+    const pending = await service.connectPending('device')
+    transport.emitData(realtimeFrame(70, 20, -90), 100)
+    const partial = realtimeFrame(90, 0, 0)
+    transport.emitData(partial.subarray(0, 8), 105)
+    expect(pending.protocol).toBe('bs-bt91')
+    expect(serviceSnapshot(service)).toMatchObject({
+      state: 'configuring', frame: null, rawBsBt91Frame: { timestamp: 100 },
+      gameInput: { connected: false, calibrated: false },
+    })
+    expect(process).not.toHaveBeenCalled()
+    expect(() => service.startCalibration()).toThrow('确认')
+    expect(() => pending.activate()).toThrow('确认')
+    expect(transport.writes).toEqual([READ_RATE, READ_ORIENT])
+    pending.activate(mode)
+    transport.emitData(partial.subarray(8), 110)
+    expect(serviceSnapshot(service).frame).toBeNull()
+    expect(process).not.toHaveBeenCalled()
+    transport.emitData(realtimeFrame(roll, 0, -180), 120)
+    expect(serviceSnapshot(service).frame?.angleX).toBeCloseTo(12, 2)
+    expect(serviceSnapshot(service).bsBt91Mounting?.mode).toBe(mode)
+    expect(process).toHaveBeenCalledTimes(1)
+    await service.disconnect()
+  })
+
+  it('结束待确认连接后，新连接不能使用旧激活回执', async () => {
+    const transport = new ConfigTransport()
+    transport.rateResponses = [0x08, 0x08]
+    transport.orientResponse = 0
+    const service = new SensorService(transport, undefined, true)
+    const old = await service.connectPending('old')
+    await service.disconnect()
+    const current = await service.connectPending('current')
+    expect(() => old.activate('back-up')).toThrow('已取消')
+    expect(serviceSnapshot(service)).toMatchObject({ state: 'configuring', frame: null })
+    current.activate('front-up')
+    expect(serviceSnapshot(service).bsBt91Mounting?.mode).toBe('front-up')
+    await service.disconnect()
+  })
+
   it('两种物理安装的四方向和四象限在中心校准后产生相同的 ROM 与游戏输入', async () => {
     const front = new ConfigTransport()
     const back = new ConfigTransport()

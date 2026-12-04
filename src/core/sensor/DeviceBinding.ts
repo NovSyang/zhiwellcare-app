@@ -2,6 +2,7 @@ import type { IKeyValueStore } from '../storage/IKeyValueStore'
 import { StorageKeys } from '../storage/StorageKeys'
 import type { SensorDevice } from './SensorDevice'
 import { normalizeMountingMode, type SensorMountingMode } from './SensorMountingMode'
+import type { SensorProductType, SensorProtocol } from './SensorProductType'
 
 /** 最近一次成功连接设备的可恢复标识，不假定设备 ID 永远稳定。 */
 export interface DeviceBinding {
@@ -11,6 +12,9 @@ export interface DeviceBinding {
   updatedAt: number
   /** 旧存档可缺省，读取后按正面朝上处理。 */
   mountingMode?: SensorMountingMode
+  /** 小程序确认型号后写入，旧版 APP 和待确认记录可缺省。 */
+  productType?: SensorProductType
+  protocol?: SensorProtocol
 }
 
 /** 设备绑定的存储接口，方便连接管理与存储实现解耦。 */
@@ -59,7 +63,8 @@ export function matchBoundDevice(binding: DeviceBinding, devices: SensorDevice[]
   return named.length === 1 ? named[0] : null
 }
 
-function isDeviceBinding(value: unknown): value is DeviceBinding {
+/** 校验通用绑定字段，型号与安装模式由各平台仓储另行校验。 */
+export function isDeviceBinding(value: unknown): value is DeviceBinding {
   if (!value || typeof value !== 'object') return false
   const binding = value as Partial<DeviceBinding>
   return typeof binding.deviceId === 'string'

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import Taro from '@tarojs/taro'
-import { connectionSnapshot, interactionsBlocked, updateState, version } from '../../app/MiniServices'
+import { interactionsBlocked, trainingDeviceLabel, updateState, version } from '../../app/MiniServices'
 import { navigateMini, useMiniTabPage } from '../../app/MiniPageSafety'
 import { miniUpdateStatusText } from '../../app/MiniUpdatePresentation'
 import MiniPageHeader from '../../components/app/MiniPageHeader.vue'
@@ -14,7 +14,7 @@ const error = ref('')
 
 // 首页只提供导航，训练历史等数据进入对应分包后再读取。
 const links = computed(() => [
-  { url: '/features/profile/settings/index', icon: '⚙', title: '训练设置', detail: `设备管理 · 个人活动范围 · ${connectionSnapshot.value.binding?.name || '未绑定设备'}` },
+  { url: '/features/profile/settings/index', icon: '⚙', title: '训练设置', detail: `设备管理 · 个人活动范围 · ${trainingDeviceLabel.value || '未绑定设备'}` },
   { url: '/features/history/overview/index', icon: '▤', title: '训练历史', detail: '查看训练成绩及回放' },
   { url: '/features/profile/update/index', icon: '↻', title: '检查更新', detail: `${version.value.displayLabel} · ${miniUpdateStatusText(updateState.value, true)}` },
   { url: '/features/profile/privacy/index', icon: '🔒', title: '隐私政策', detail: '数据用途与隐私保护说明' },

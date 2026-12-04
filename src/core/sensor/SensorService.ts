@@ -6,6 +6,7 @@ import type { SensorConnectionState, SensorDevice } from './SensorDevice'
 import type { SensorFrame } from './SensorFrame'
 import { adaptBsBt91Mounting } from './SensorMountingAdapter'
 import { DEFAULT_SENSOR_MOUNTING_MODE, normalizeMountingMode, type SensorMountingMode } from './SensorMountingMode'
+import type { SensorProtocol } from './SensorProductType'
 import type { SensorOrientationStream } from './SensorOrientationStream'
 import { BATTERY_POLL_INTERVAL_MS, createEmptyBatteryState, decodeBatteryPercent, type SensorBatteryState } from './bsbt91/BsBt91Battery'
 import {
@@ -36,6 +37,12 @@ export interface SensorRuntimeSnapshot {
 }
 
 type DelayFunction = (milliseconds: number) => Promise<void>
+
+/** 激活函数只对应创建它的 BLE 连接，掉线或切换后不能复用。 */
+export interface PendingSensorConnection {
+  protocol: SensorProtocol
+  activate(mode?: SensorMountingMode): void
+}
 
 interface BsBt91MountingStatus {
   mode: SensorMountingMode
@@ -82,6 +89,7 @@ export class SensorService {
   private connectionGeneration = 0
   private setupGeneration: number | null = null
   private transportReady = false
+  private awaitingActivation = false
 
   constructor(
     private readonly transport: ISensorTransport,
@@ -98,8 +106,44 @@ export class SensorService {
   }
 
   async connect(deviceId: string, mountingMode?: SensorMountingMode): Promise<SensorMountingMode | void> {
+    const { generation } = await this.initializeConnection(deviceId, mountingMode, false)
+    this.finishConnectionSetup(generation)
+    if (this.enableBsBt91Mounting) return this.bsBt91Mounting?.mode ?? DEFAULT_SENSOR_MOUNTING_MODE
+  }
+
+  /** 小程序先确认真实协议，等绑定保存成功后才打开运动输入。 */
+  async connectPending(deviceId: string): Promise<PendingSensorConnection> {
+    const { generation, protocol, orient } = await this.initializeConnection(deviceId, undefined, true)
+    return {
+      protocol,
+      activate: (mode) => {
+        this.ensureSetupActive(generation)
+        if (protocol === 'bs-bt91') {
+          if (mode !== 'front-up' && mode !== 'back-up') throw new Error('请先确认设备型号。')
+          this.bsBt91Mounting = { mode, orient }
+          // 丢掉待确认期间收到的半帧，避免它在激活后拼成可训练数据。
+          this.assembler.reset()
+        }
+        // 诊断帧不补发，只让激活后新收到的帧参加校准。
+        this.frame = null
+        this.motion.resetCalibration()
+        this.gameInput = { ...this.gameInput, calibrated: false }
+        this.awaitingActivation = false
+        this.finishConnectionSetup(generation)
+      },
+    }
+  }
+
+  private async initializeConnection(deviceId: string, mountingMode: SensorMountingMode | undefined, pending: boolean) {
     const generation = this.beginConnectionSetup()
+    this.awaitingActivation = pending
+    if (pending) {
+      // 前一台设备的中心不能在新设备的待确认期间继续显示或使用。
+      this.motion.resetCalibration()
+      this.gameInput = { ...this.gameInput, calibrated: false }
+    }
     let transportConnected = false
+    let orient: number | null | undefined
 
     try {
       await this.transport.connect(deviceId)
@@ -112,19 +156,21 @@ export class SensorService {
           return this.transport.write(bytes)
         })
       } else {
-        if (this.enableBsBt91Mounting) {
+        if (this.enableBsBt91Mounting && !pending) {
           // 实际协议确认后再应用方向，首帧处理前先丢弃旧连接的校准零点。
           this.bsBt91Mounting = { mode: normalizeMountingMode(mountingMode), orient: undefined }
           this.motion.resetCalibration()
           this.gameInput = { ...this.gameInput, calibrated: false }
         }
         await this.ensureOutputRate50Hz(generation)
-        if (this.bsBt91Mounting) await this.readBsBt91Orient(generation)
+        if (this.enableBsBt91Mounting || pending) {
+          orient = await this.readBsBt91Orient(generation)
+          if (this.bsBt91Mounting) this.bsBt91Mounting = { mode: this.bsBt91Mounting.mode, orient }
+        }
       }
       this.ensureSetupActive(generation)
-      const appliedMode = this.bsBt91Mounting?.mode ?? DEFAULT_SENSOR_MOUNTING_MODE
-      this.finishConnectionSetup(generation)
-      if (this.enableBsBt91Mounting) return appliedMode
+      const protocol: SensorProtocol = this.orientationStream ? 'dongjing' : 'bs-bt91'
+      return { generation, protocol, orient }
     } catch (error) {
       // 新连接或主动断开已经接管时，不允许旧任务再改变当前状态。
       if (generation !== this.connectionGeneration) throw error
@@ -182,6 +228,8 @@ export class SensorService {
   }
 
   startCalibration(): void {
+    if (this.awaitingActivation) throw new Error('请先完成设备型号确认。')
+    if (this.enableBsBt91Mounting && this.state !== 'connected') throw new Error('连接设备后才能开始中心校准。')
     this.motion.startCalibration(1000)
     this.publish()
   }
@@ -253,6 +301,11 @@ export class SensorService {
 
   /** BS-BT91 的 0x61 实时帧进入姿态处理，寄存器回包单独处理。 */
   private handleRealtimeFrame(bytes: Uint8Array, timestamp: number): void {
+    if (this.awaitingActivation) {
+      // 保留最新原始帧供诊断，禁止待确认阶段更新 ROM 和游戏输入。
+      if (this.transportReady) this.rawBsBt91Frame = this.parser.parseRealtimeFrame(bytes, timestamp) ?? this.rawBsBt91Frame
+      return
+    }
     // 小程序在确认实际协议前跳过实时帧，避免先用错误方向发布一帧。
     if (this.enableBsBt91Mounting && !this.bsBt91Mounting) return
     const frame = this.parser.parseRealtimeFrame(bytes, timestamp)
@@ -269,6 +322,8 @@ export class SensorService {
 
   /** 两种协议使用同一采样统计、中心校准和游戏输入流程。 */
   private publishOrientation(frame: SensorFrame): void {
+    // 透传协议握手仍可处理通知，待绑定阶段不发布姿态。
+    if (this.awaitingActivation) return
     this.frame = frame
     this.frameTimes.push(frame.timestamp)
     const threshold = frame.timestamp - 1000
@@ -312,9 +367,7 @@ export class SensorService {
   }
 
   /** 两种外壳朝向都要求水平 ORIENT=0x00，只读取并显示诊断。 */
-  private async readBsBt91Orient(generation: number): Promise<void> {
-    const mounting = this.bsBt91Mounting
-    if (!mounting) return
+  private async readBsBt91Orient(generation: number): Promise<number | null> {
     let orient: number | null
     try {
       orient = (await this.readRegister(BS_BT91_REGISTER.orient, generation)).values[0] ?? null
@@ -323,7 +376,7 @@ export class SensorService {
       orient = null
     }
     this.ensureSetupActive(generation)
-    this.bsBt91Mounting = { mode: mounting.mode, orient }
+    return orient
   }
 
   /** 等待指定寄存器的下一条 0x71 回包；等待器必须早于写命令注册。 */
@@ -458,6 +511,7 @@ export class SensorService {
     // 掉线、主动断开与重新连接都不能沿用上一台设备的安装诊断。
     this.bsBt91Mounting = undefined
     this.rawBsBt91Frame = undefined
+    this.awaitingActivation = false
   }
 
   private getSnapshot(): SensorRuntimeSnapshot {

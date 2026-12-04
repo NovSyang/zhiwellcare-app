@@ -1,12 +1,19 @@
 import type { SensorConnectionManager } from '../../../../src/core/sensor/SensorConnectionManager'
 import type { SensorConnectionState, SensorDevice } from '../../../../src/core/sensor/SensorDevice'
-import type { SensorMountingMode } from '../../../../src/core/sensor/SensorMountingMode'
+import { isSensorProductType, type SensorProductType } from '../../../../src/core/sensor/SensorProductType'
 import type { MiniOperationSafety } from './MiniOperationSafety'
 import type { MiniReconnectPolicy } from './MiniReconnectPolicy'
 
 export type DeviceAction = 'idle' | 'scanning' | 'selecting' | 'reconnecting' | 'disconnecting' | 'forgetting' | 'calibrating' | 'auto-connecting' | 'suspending'
 type Manager = Pick<SensorConnectionManager, 'getSnapshot' | 'cancelCurrentWorkflow' | 'connect' | 'switchDevice'
-  | 'disconnectManually' | 'forgetCurrentDevice' | 'startupConnect' | 'reconnectAfterDrop' | 'reconnectNow'>
+  | 'disconnectManually' | 'forgetCurrentDevice' | 'startupConnect' | 'reconnectAfterDrop' | 'reconnectNow' | 'rebindProduct'>
+
+interface ProductChoice {
+  owner: symbol
+  submitting: boolean
+  resolve: (productType: SensorProductType) => void
+  reject: (error: Error) => void
+}
 
 interface Options {
   manager: Manager
@@ -33,6 +40,7 @@ export class MiniDeviceCoordinator {
   private cleanup: Promise<void> | null = null
   private action: DeviceAction = 'idle'
   private owner: symbol | undefined
+  private productChoice: ProductChoice | null = null
   private stopAction: DeviceAction = 'suspending'
   private state: SensorConnectionState = 'idle'
   private calibrationRelease: (() => void) | null = null
@@ -47,9 +55,11 @@ export class MiniDeviceCoordinator {
 
   getSnapshot() {
     const binding = this.options.manager.getSnapshot().binding
+    const choice = this.productChoice
     return { initialized: this.initialized, foreground: this.visible, error: this.error,
       action: this.cleanup ? this.stopAction : this.calibrationRelease ? 'calibrating' as const : this.action,
       calibrating: this.calibrating,
+      productChoice: choice && { owner: choice.owner, submitting: choice.submitting },
       policyNeedsRepair: this.initialized && this.options.policy.needsRepair(binding?.deviceId),
       autoReconnectSuppressed: !!binding && !this.options.policy.allows(binding.deviceId) }
   }
@@ -104,6 +114,9 @@ export class MiniDeviceCoordinator {
     const wasCalibrating = this.calibrating
     this.state = state
     this.calibrating = state === 'connected' && calibrating
+    if (this.productChoice && (state === 'disconnected' || state === 'error')) {
+      this.rejectProductChoice(new Error('蓝牙连接已中断，请重新选择设备。'))
+    }
     if (this.calibrationRelease && !this.calibrating) {
       const release = this.calibrationRelease
       this.calibrationRelease = null
@@ -117,34 +130,67 @@ export class MiniDeviceCoordinator {
     return this.run('scanning', async () => this.options.scan())
   }
 
-  select(device: SensorDevice, owner?: symbol, mountingMode?: SensorMountingMode): Promise<void> {
+  select(device: SensorDevice, owner?: symbol): Promise<void> {
     return this.run('selecting', async (current) => {
       const binding = this.options.manager.getSnapshot().binding
-      // 重选当前设备只恢复原绑定，新设备才使用扫描界面的方向选项。
+      // 由连接管理器按实际协议和设备身份恢复型号，页面只传选中的设备。
       if (binding?.deviceId === device.id && this.state === 'connected') return
-      if (binding?.deviceId === device.id) await this.options.manager.reconnectNow()
-      else if (binding) await this.options.manager.switchDevice(device, this.options.policy.allows(binding.deviceId), mountingMode)
-      else await this.options.manager.connect(device, mountingMode)
+      if (binding) await this.options.manager.switchDevice(device, this.options.policy.allows(binding.deviceId))
+      else await this.options.manager.connect(device)
       this.confirmConnected(device.id, current)
       await this.options.policy.save(device.id, true)
     }, owner)
   }
 
-  reconnect(requiredId?: string): Promise<void> {
+  reconnect(requiredId?: string, owner?: symbol): Promise<void> {
     return this.run('reconnecting', async (current) => {
       const binding = this.options.manager.getSnapshot().binding
       if (!binding || (requiredId && binding.deviceId !== requiredId)) throw new Error('请先选择本次训练绑定的设备。')
-      await this.options.manager.reconnectNow()
-      this.confirmConnected(binding.deviceId, current)
-      await this.options.policy.save(binding.deviceId, true)
+      await this.options.manager.reconnectNow(owner !== undefined)
+      const id = this.options.manager.getSnapshot().binding?.deviceId ?? binding.deviceId
+      this.confirmConnected(id, current)
+      await this.options.policy.save(id, true)
+    }, owner)
+  }
+
+  /** 持有本次设备动作的锁，直到型号确认、取消或连接中断。 */
+  chooseProduct(): Promise<SensorProductType> {
+    const owner = this.owner
+    if (!owner || !this.visible || this.cleanup || this.productChoice) {
+      return Promise.reject(new Error('请在设备页重新选择设备并确认型号。'))
+    }
+    return new Promise((resolve, reject) => {
+      this.productChoice = { owner, submitting: false, resolve, reject }
+      this.publish()
     })
+  }
+
+  completeProductSelection(productType: SensorProductType, owner: symbol): void {
+    const choice = this.productChoice
+    if (!choice || choice.owner !== owner || choice.submitting || !this.visible || !isSensorProductType(productType)) return
+    // 等待同一个设备动作提交，快速重复点击只会确认一次。
+    choice.submitting = true
+    choice.resolve(productType)
+    this.publish()
+  }
+
+  rebindProduct(owner: symbol): Promise<void> {
+    return this.run('selecting', async (current) => {
+      const id = this.options.manager.getSnapshot().binding?.deviceId
+      if (!id) throw new Error('请先连接需要重新绑定的设备。')
+      await this.options.manager.rebindProduct()
+      this.confirmConnected(id, current)
+      await this.options.policy.save(id, true)
+    }, owner)
   }
 
   disconnect(): Promise<void> { return this.stopByUser('disconnecting') }
   forget(): Promise<void> { return this.stopByUser('forgetting') }
 
   cancelSelection(owner: symbol) {
-    if (this.action === 'selecting' && this.owner === owner) void this.close('suspending').catch(() => undefined)
+    if ((this.action === 'selecting' || this.action === 'reconnecting') && this.owner === owner) {
+      void this.close('suspending').catch(() => undefined)
+    }
   }
 
   startCalibration() {
@@ -204,6 +250,7 @@ export class MiniDeviceCoordinator {
     } finally {
       this.work = null
       this.owner = undefined
+      this.productChoice = null
       this.action = 'idle'
       release()
       this.publish()
@@ -243,6 +290,7 @@ export class MiniDeviceCoordinator {
     const previous = this.work
     this.revision += 1
     this.options.manager.cancelCurrentWorkflow()
+    this.rejectProductChoice(new Error('设备操作已取消。'))
     this.invalidateCalibration()
     this.stopAction = action
     // 后台/过期选择只释放蓝牙。主动操作则把当前绑定的偏好写为 false。
@@ -286,6 +334,14 @@ export class MiniDeviceCoordinator {
     finally { await this.options.suspendTransport() }
   }
 
+  private rejectProductChoice(error: Error) {
+    const choice = this.productChoice
+    if (!choice) return
+    this.productChoice = null
+    choice.reject(error)
+    this.publish()
+  }
+
   private scheduleAuto() {
     if (this.autoScheduled) return
     this.autoScheduled = true
@@ -302,7 +358,10 @@ export class MiniDeviceCoordinator {
         if (blocked) throw new Error(blocked)
         if (drop) await this.options.manager.reconnectAfterDrop()
         else await this.options.manager.startupConnect()
-        this.confirmConnected(id, current)
+        const restoredId = this.options.manager.getSnapshot().binding?.deviceId ?? id
+        this.confirmConnected(restoredId, current)
+        // 唯一地址回退获得新 ID 后，将重连偏好指向同一台设备的新 ID。
+        if (restoredId !== id) await this.options.policy.save(restoredId, true)
       }).catch(() => undefined)
     })
   }

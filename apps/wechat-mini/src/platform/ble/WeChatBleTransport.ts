@@ -195,6 +195,7 @@ export class WeChatBleTransport implements ISensorTransport {
     const onFound: FoundCallback = ({ devices: found }) => {
       if (generation !== this.generation) return
       for (const device of found) {
+        if (!device.deviceId?.trim()) continue
         const localName = device.localName?.trim()
         const deviceName = device.name?.trim()
         const name = localName || deviceName || ''
@@ -208,7 +209,9 @@ export class WeChatBleTransport implements ISensorTransport {
         if (!bsBt91 && !dongJing) continue
         if (dongJingName) namedDongJingDevices.add(device.deviceId)
         const displayName = dongJingName || name || devices.get(device.deviceId)?.name || (bsBt91 ? 'BS-BT91' : 'DongJing 串口透传')
-        devices.set(device.deviceId, { id: device.deviceId, name: displayName })
+        // 仅保存微信明确返回的 MAC 形式地址，UUID 和广播名称都不能用来推断地址。
+        const address = /^([\da-f]{2}:){5}[\da-f]{2}$/i.test(device.deviceId) ? device.deviceId.toUpperCase() : undefined
+        devices.set(device.deviceId, { id: device.deviceId, name: displayName, ...(address ? { address } : {}) })
       }
     }
     try {
@@ -227,7 +230,10 @@ export class WeChatBleTransport implements ISensorTransport {
         })
         this.ensureCurrent(generation)
         this.namedDongJingDevices = namedDongJingDevices
-        return [...devices.values()]
+        const results = [...devices.values()]
+        // 同一扫描出现重复地址时，仅保留各自的精确 ID，不把地址用于绑定恢复。
+        return results.map((device) => device.address && results.some((other) => other.id !== device.id && other.address === device.address)
+          ? { id: device.id, name: device.name } : device)
       } finally {
         this.cancelScan = null
         this.api.offBluetoothDeviceFound(onFound)
